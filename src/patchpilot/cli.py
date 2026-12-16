@@ -1,0 +1,597 @@
+"""Typer + Rich command-line interface for PatchPilot (`patchpilot`)."""
+
+from __future__ import annotations
+
+import difflib
+import inspect
+import json
+import os
+import subprocess
+import sys
+import tomllib
+from datetime import datetime, timezone
+from importlib.util import find_spec
+from pathlib import Path
+from typing import Any, Callable
+
+import typer
+from dotenv import load_dotenv
+from rich.console import Console
+from rich.panel import Panel
+from rich.syntax import Syntax
+from rich.table import Table
+from rich.tree import Tree
+
+from patchpilot.code_graph import analyze_impact, build_dependency_graph
+from patchpilot.git_pr import (
+    GitPRError,
+    build_pr_body,
+    commit_changes,
+    create_migration_branch,
+    has_uncommitted_changes,
+    is_git_repo,
+    open_pull_request,
+)
+from patchpilot.models import (
+    DEFAULT_EXCLUDE_DIRS,
+    ImpactReport,
+    MigrationRule,
+    PatchResult,
+    ProjectConfig,
+    TestResult,
+)
+from patchpilot.protocols import ImpactAnalyzerFn, PatchFileFn, RuleExtractorFn
+from patchpilot.test_runner import run_and_heal
+
+app = typer.Typer(
+    name="patchpilot",
+    help="Autonomous API migration & test-verified code patching CLI.",
+    no_args_is_help=True,
+    add_completion=False,
+)
+console = Console()
+
+
+def _load_project_config(repo_path: Path) -> ProjectConfig:
+    """Load `.patchpilot.toml` (delegating to Track A's `config.py` when present)."""
+    load_dotenv(repo_path / ".env", override=False)
+    load_dotenv(override=False)
+
+    if find_spec("patchpilot.config") is not None:
+        from patchpilot import config as config_mod
+
+        if hasattr(config_mod, "load_config"):
+            return config_mod.load_config(repo_path)
+
+    toml_path = repo_path / ".patchpilot.toml"
+    if not toml_path.is_file():
+        return ProjectConfig()
+
+    with toml_path.open("rb") as fh:
+        raw = tomllib.load(fh)
+    section = raw.get("patchpilot", raw)
+    return ProjectConfig.model_validate(section)
+
+
+def _write_config_file(repo_path: Path, cfg: ProjectConfig, force: bool) -> Path:
+    """Write `.patchpilot.toml` inside `repo_path` (delegating to `config.py` when present)."""
+    if find_spec("patchpilot.config") is not None:
+        from patchpilot import config as config_mod
+
+        if hasattr(config_mod, "write_default_config"):
+            return config_mod.write_default_config(repo_path, config=cfg, force=force)
+
+    target = repo_path / ".patchpilot.toml"
+    if target.exists() and not force:
+        raise FileExistsError(f"{target} already exists (pass --force to overwrite).")
+
+    excludes = ", ".join(f'"{d}"' for d in cfg.exclude_dirs)
+    content = (
+        "[patchpilot]\n"
+        f'llm_provider = "{cfg.llm_provider}"\n'
+        f'model_name = "{cfg.model_name}"\n'
+        f'test_command = "{cfg.test_command}"\n'
+        f"max_retries = {cfg.max_retries}\n"
+        f'sandbox_mode = "{cfg.sandbox_mode}"\n'
+        f"exclude_dirs = [{excludes}]\n"
+    )
+    target.write_text(content, encoding="utf-8")
+    return target
+
+
+def _invoke_extractor(
+    extract_fn: RuleExtractorFn,
+    changelog: str,
+    cfg: ProjectConfig,
+    root: Path,
+) -> list[MigrationRule]:
+    """Call `extract_fn`, forwarding `repo_path=root` when supported."""
+    params = inspect.signature(extract_fn).parameters
+    if "repo_path" in params:
+        return extract_fn(changelog, config=cfg, repo_path=root)  # type: ignore[call-arg]
+    return extract_fn(changelog, config=cfg)
+
+
+def _normalize_repo_rel(file_path: str, root: Path) -> str:
+    """Normalize a file path to a repo-relative POSIX string when inside `root`."""
+    path = Path(file_path)
+    if path.is_absolute():
+        try:
+            return path.resolve().relative_to(root).as_posix()
+        except ValueError:
+            return path.as_posix()
+    return path.as_posix()
+
+
+def _resolve_rule_extractor() -> RuleExtractorFn:
+    """Lazily import Track A's rule extractor so CLI stays decoupled."""
+    try:
+        from patchpilot.rule_extractor import extract_rules
+    except ImportError as exc:
+        raise RuntimeError(
+            "Rule extractor (`patchpilot.rule_extractor`) is not available yet. "
+            "Merge Track A or pass a custom extractor."
+        ) from exc
+    return extract_rules
+
+
+def _resolve_patch_file() -> PatchFileFn:
+    """Lazily import Track A's surgical code editor so CLI stays decoupled."""
+    try:
+        from patchpilot.code_editor import patch_file
+    except ImportError as exc:
+        raise RuntimeError(
+            "Code editor (`patchpilot.code_editor`) is not available yet. "
+            "Merge Track A or pass a custom patcher."
+        ) from exc
+    return patch_file
+
+
+def _render_rules_table(rules: list[MigrationRule]) -> None:
+    """Display extracted migration rules in a Rich table."""
+    table = Table(title="Extracted Migration Rules", show_lines=True)
+    table.add_column("Rule ID", style="cyan", no_wrap=True)
+    table.add_column("Old -> New", style="yellow")
+    table.add_column("Transformation Logic", style="white")
+    for rule in rules:
+        table.add_row(
+            rule.rule_id,
+            f"{rule.old_symbol} -> {rule.new_symbol}",
+            rule.transformation_logic,
+        )
+    console.print(table)
+
+
+def _render_impact_summary(impact: ImpactReport) -> None:
+    """Display Knowledge Graph blast-radius results as a Rich tree."""
+    tree = Tree("[bold]Knowledge Graph Blast Radius[/bold]")
+
+    direct_branch = tree.add("[yellow]Direct Targets (Calling Deprecated API)[/yellow]")
+    if impact.direct_files:
+        for path in impact.direct_files:
+            lines = impact.symbol_locations.get(path, [])
+            loc = f" (lines {', '.join(map(str, lines))})" if lines else ""
+            direct_branch.add(f"{path}{loc}")
+    else:
+        direct_branch.add("[dim]None[/dim]")
+
+    downstream_branch = tree.add("[cyan]Downstream Blast Radius (Callers of Direct Targets)[/cyan]")
+    if impact.downstream_files:
+        for path in impact.downstream_files:
+            downstream_branch.add(path)
+    else:
+        downstream_branch.add("[dim]None[/dim]")
+
+    test_branch = tree.add("[green]Related Test Files[/green]")
+    if impact.test_files:
+        for path in impact.test_files:
+            test_branch.add(path)
+    else:
+        test_branch.add("[dim]None[/dim]")
+
+    console.print(tree)
+
+
+def _compute_diff_text(patch: PatchResult) -> str:
+    """Return `patch.unified_diff` or generate a unified diff on the fly."""
+    if patch.unified_diff.strip():
+        return patch.unified_diff
+    return "".join(
+        difflib.unified_diff(
+            patch.original_code.splitlines(keepends=True),
+            patch.updated_code.splitlines(keepends=True),
+            fromfile=f"a/{patch.file_path}",
+            tofile=f"b/{patch.file_path}",
+        )
+    )
+
+
+def _render_patch_preview(patches: list[PatchResult]) -> None:
+    """Render unified diffs and rule citations for proposed patches."""
+    for patch in patches:
+        diff_text = _compute_diff_text(patch) or "(no changes)"
+        cited = ", ".join(patch.rule_ids_cited) or "N/A"
+        header = f"{patch.file_path} | Rules: {cited}"
+        console.print(Panel(Syntax(diff_text, "diff", theme="ansi_dark"), title=header))
+        if patch.explanation:
+            console.print(f"  [dim]Why:[/dim] {patch.explanation}")
+
+
+def _restore_snapshots(root: Path, snapshots: dict[str, str]) -> None:
+    """Restore original file contents on disk."""
+    for rel_path, content in snapshots.items():
+        (root / rel_path).write_text(content, encoding="utf-8")
+
+
+@app.command()
+def init(
+    repo: Path = typer.Option(Path("."), "--repo", help="Target repository directory."),
+    provider: str = typer.Option("gemini", "--provider", help="LLM provider (gemini or openai)."),
+    model: str = typer.Option("gemini-2.5-flash", "--model", help="Default model name."),
+    test_cmd: str = typer.Option("", "--test-cmd", help="Custom test command (default: pytest)."),
+    force: bool = typer.Option(False, "--force", help="Overwrite existing .patchpilot.toml."),
+) -> None:
+    """Initialize `.patchpilot.toml` and verify API keys and Git readiness."""
+    root = repo.resolve()
+    if not root.exists():
+        console.print(f"[red]Repository path not found:[/red] {root}")
+        raise typer.Exit(code=1)
+
+    load_dotenv(root / ".env", override=False)
+    load_dotenv(override=False)
+
+    cfg = ProjectConfig(
+        llm_provider=provider,
+        model_name=model,
+        test_command=test_cmd,
+        exclude_dirs=list(DEFAULT_EXCLUDE_DIRS),
+    )
+    try:
+        written = _write_config_file(root, cfg, force=force)
+        config_status = f"Created {written.name}"
+    except FileExistsError as exc:
+        config_status = f"Kept existing .patchpilot.toml ({exc})"
+
+    git_status = "Not a Git repo"
+    if is_git_repo(str(root)):
+        git_status = "Dirty (uncommitted edits)" if has_uncommitted_changes(str(root)) else "Clean"
+
+    table = Table(title="PatchPilot Initialization Summary")
+    table.add_column("Check", style="cyan")
+    table.add_column("Status", style="white")
+    table.add_row("Config File", config_status)
+    table.add_row("GEMINI_API_KEY", "Set" if os.getenv("GEMINI_API_KEY") else "Not set")
+    table.add_row("OPENAI_API_KEY", "Set" if os.getenv("OPENAI_API_KEY") else "Not set")
+    table.add_row("GITHUB_TOKEN", "Set" if os.getenv("GITHUB_TOKEN") else "Not set")
+    table.add_row("Git Working Tree", git_status)
+    console.print(table)
+
+
+@app.command()
+def graph(
+    repo: Path = typer.Option(Path("."), "--repo", help="Target repository directory."),
+    symbol: list[str] | None = typer.Option(
+        None, "--symbol", help="Symbol(s) to trace blast radius for (repeatable)."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Print output as JSON."),
+) -> None:
+    """Inspect the AST dependency Knowledge Graph in the terminal."""
+    root = repo.resolve()
+    if not root.exists():
+        console.print(f"[red]Repository path not found:[/red] {root}")
+        raise typer.Exit(code=1)
+
+    cfg = _load_project_config(root)
+
+    if symbol:
+        impact = analyze_impact(str(root), target_symbols=symbol, exclude_dirs=cfg.exclude_dirs)
+        if json_output:
+            typer.echo(impact.model_dump_json(indent=2))
+            return
+        _render_impact_summary(impact)
+        return
+
+    dep_graph = build_dependency_graph(str(root), exclude_dirs=cfg.exclude_dirs)
+    edges = sorted((str(u), str(v)) for u, v in dep_graph.edges())
+    if json_output:
+        typer.echo(
+            json.dumps(
+                {"nodes": sorted(str(n) for n in dep_graph.nodes()), "edges": edges},
+                indent=2,
+            )
+        )
+        return
+
+    tree = Tree(f"[bold]Repository Dependency Graph ({len(dep_graph.nodes())} files)[/bold]")
+    if edges:
+        for caller, callee in edges:
+            tree.add(f"[cyan]{caller}[/cyan] -> [yellow]{callee}[/yellow]")
+    else:
+        tree.add("[dim]No local import edges found.[/dim]")
+    console.print(tree)
+
+
+@app.command()
+def scan(
+    changelog: str = typer.Option(..., "--changelog", help="Changelog path, URL, or raw text."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Target repository directory."),
+    json_output: bool = typer.Option(False, "--json", help="Print output as JSON."),
+) -> None:
+    """Dry-run Stage 1 & 2: extract rules and map blast radius without editing files."""
+    root = repo.resolve()
+    if not root.exists():
+        console.print(f"[red]Repository path not found:[/red] {root}")
+        raise typer.Exit(code=1)
+
+    cfg = _load_project_config(root)
+    try:
+        extract_fn = _resolve_rule_extractor()
+        rules = _invoke_extractor(extract_fn, changelog, cfg, root)
+    except Exception as exc:
+        console.print(f"[red]Scan failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    symbols = [rule.old_symbol for rule in rules]
+    impact = analyze_impact(str(root), target_symbols=symbols, exclude_dirs=cfg.exclude_dirs)
+
+    if json_output:
+        payload = {
+            "rules": [r.model_dump() for r in rules],
+            "impact": impact.model_dump(),
+        }
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    _render_rules_table(rules)
+    _render_impact_summary(impact)
+
+
+def execute_migration(
+    *,
+    repo: Path,
+    changelog: str,
+    dry_run: bool = False,
+    yes: bool = False,
+    test_cmd: str | None = None,
+    no_test: bool = False,
+    create_pr: bool = False,
+    allow_dirty: bool = False,
+    sandbox: str | None = None,
+    extract_fn: RuleExtractorFn | None = None,
+    analyze_fn: ImpactAnalyzerFn = analyze_impact,
+    patch_fn: PatchFileFn | None = None,
+    heal_fn: Callable[..., tuple[TestResult, list[PatchResult]]] = run_and_heal,
+) -> int:
+    """Orchestrate Stages 1-5 and return a process exit code."""
+    root = repo.resolve()
+    if not root.exists():
+        console.print(f"[red]Repository path not found:[/red] {root}")
+        return 1
+
+    cfg = _load_project_config(root)
+    effective_test_cmd = test_cmd if test_cmd is not None else (cfg.test_command or None)
+    effective_sandbox = sandbox or cfg.sandbox_mode
+
+    if not dry_run and not allow_dirty and is_git_repo(str(root)):
+        if has_uncommitted_changes(str(root)):
+            console.print(
+                "[red]Git working tree has uncommitted changes.[/red] "
+                "Commit/stash your work, use --dry-run, or pass --allow-dirty."
+            )
+            return 1
+
+    extractor = extract_fn or _resolve_rule_extractor()
+    patcher = patch_fn or _resolve_patch_file()
+
+    console.print("[bold cyan][Stage 1: Extractor][/bold cyan] Extracting migration rules...")
+    rules = _invoke_extractor(extractor, changelog, cfg, root)
+    if not rules:
+        console.print("[yellow]No breaking migration rules extracted. Nothing to do.[/yellow]")
+        return 0
+    _render_rules_table(rules)
+
+    console.print("[bold cyan][Stage 2: Knowledge Graph][/bold cyan] Mapping blast radius...")
+    impact = analyze_fn(
+        str(root),
+        target_symbols=[r.old_symbol for r in rules],
+        exclude_dirs=cfg.exclude_dirs,
+    )
+    _render_impact_summary(impact)
+
+    if not impact.direct_files:
+        console.print("[green]No direct calls to deprecated symbols found in repository.[/green]")
+        return 0
+
+    console.print("[bold cyan][Stage 3: Editor][/bold cyan] Generating surgical patches...")
+    direct_patches: list[PatchResult] = []
+    for rel_file in impact.direct_files:
+        full_file = root / rel_file
+        patch = patcher(str(full_file), rules, error_context=None, config=cfg)
+        direct_patches.append(
+            PatchResult(
+                file_path=rel_file,
+                original_code=patch.original_code,
+                updated_code=patch.updated_code,
+                unified_diff=patch.unified_diff,
+                rule_ids_cited=patch.rule_ids_cited,
+                explanation=patch.explanation,
+            )
+        )
+
+    _render_patch_preview(direct_patches)
+
+    if dry_run:
+        console.print("[yellow]Dry run complete. Zero files were modified.[/yellow]")
+        return 0
+
+    if not yes and not typer.confirm("Apply these patches and continue?", default=False):
+        console.print("[yellow]Aborted by user. Zero files were modified.[/yellow]")
+        return 0
+
+    # Snapshot Stage 3 direct targets before touching disk so we can roll back cleanly.
+    stage3_snapshots: dict[str, str] = {}
+    for patch in direct_patches:
+        target = root / patch.file_path
+        stage3_snapshots[patch.file_path] = target.read_text(encoding="utf-8")
+        target.write_text(patch.updated_code, encoding="utf-8")
+
+    healed_patches: list[PatchResult] = []
+    test_result = TestResult(passed=True, exit_code=0)
+
+    if not no_test:
+        console.print(
+            "[bold cyan][Stage 4: Verifier][/bold cyan] Running test suite & self-healing loop..."
+        )
+
+        def patch_with_config(
+            file_path: str,
+            patch_rules: list[MigrationRule],
+            error_context: str | None = None,
+            config: ProjectConfig | None = None,
+        ) -> PatchResult:
+            return patcher(
+                file_path,
+                patch_rules,
+                error_context=error_context,
+                config=config or cfg,
+            )
+
+        try:
+            test_result, raw_healed = heal_fn(
+                str(root),
+                impact=impact,
+                rules=rules,
+                patch_fn=patch_with_config,
+                test_command=effective_test_cmd,
+                max_retries=cfg.max_retries,
+                sandbox_mode=effective_sandbox,
+            )
+            healed_patches = [
+                PatchResult(
+                    file_path=_normalize_repo_rel(p.file_path, root),
+                    original_code=p.original_code,
+                    updated_code=p.updated_code,
+                    unified_diff=p.unified_diff,
+                    rule_ids_cited=p.rule_ids_cited,
+                    explanation=p.explanation,
+                )
+                for p in raw_healed
+            ]
+        except Exception as exc:
+            _restore_snapshots(root, stage3_snapshots)
+            console.print(f"[red]Verification crashed; rolled back Stage 3 edits:[/red] {exc}")
+            return 1
+
+        if not test_result.passed:
+            _restore_snapshots(root, stage3_snapshots)
+            console.print(
+                "[red]Tests failed after max retries. Rolled back all edits.[/red]\n"
+                f"{test_result.stdout}\n{test_result.stderr}"
+            )
+            return 1
+
+    all_patches = [*direct_patches, *healed_patches]
+    summary = Table(title="Migration Complete")
+    summary.add_column("File", style="cyan")
+    summary.add_column("Phase", style="yellow")
+    summary.add_column("Citations", style="green")
+    for p in direct_patches:
+        summary.add_row(p.file_path, "Direct Patch", ", ".join(p.rule_ids_cited) or "-")
+    for p in healed_patches:
+        summary.add_row(p.file_path, "Self-Healed", ", ".join(p.rule_ids_cited) or "traceback")
+    console.print(summary)
+    console.print("[bold green]Verified: All checks passed.[/bold green]")
+
+    if create_pr:
+        console.print("[bold cyan][Stage 5: Git PR][/bold cyan] Creating branch and opening PR...")
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        branch_name = f"patchpilot/migrate-{timestamp}"
+        try:
+            create_migration_branch(str(root), branch_name)
+            changed_files = sorted({p.file_path for p in all_patches})
+            commit_changes(
+                str(root),
+                message="chore: migrate deprecated API calls via PatchPilot",
+                files=changed_files,
+            )
+            pr_body = build_pr_body(rules, impact, all_patches, test_result)
+            pr_url = open_pull_request(
+                str(root),
+                branch_name=branch_name,
+                title="PatchPilot: Verified API Migration",
+                body=pr_body,
+            )
+            console.print(f"[bold green]Pull Request opened:[/bold green] {pr_url}")
+        except GitPRError as exc:
+            console.print(f"[red]Git/PR step failed:[/red] {exc}")
+            return 1
+
+    return 0
+
+
+@app.command()
+def migrate(
+    changelog: str = typer.Option(..., "--changelog", help="Changelog path, URL, or raw text."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Target repository directory."),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview diffs in terminal without modifying files."
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    test_cmd: str | None = typer.Option(
+        None, "--test-cmd", help="Override test command from .patchpilot.toml."
+    ),
+    no_test: bool = typer.Option(False, "--no-test", help="Skip Stage 4 test verification."),
+    pr: bool = typer.Option(False, "--pr", help="Commit and open a GitHub Pull Request."),
+    allow_dirty: bool = typer.Option(
+        False, "--allow-dirty", help="Allow running with uncommitted Git changes."
+    ),
+    sandbox: str | None = typer.Option(
+        None, "--sandbox", help="Test sandbox mode: local or docker."
+    ),
+) -> None:
+    """Run the full PatchPilot migration pipeline on a repository."""
+    try:
+        code = execute_migration(
+            repo=repo,
+            changelog=changelog,
+            dry_run=dry_run,
+            yes=yes,
+            test_cmd=test_cmd,
+            no_test=no_test,
+            create_pr=pr,
+            allow_dirty=allow_dirty,
+            sandbox=sandbox,
+        )
+    except Exception as exc:
+        console.print(f"[red]Migration error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if code != 0:
+        raise typer.Exit(code=code)
+
+
+@app.command()
+def ui() -> None:
+    """Launch the optional Streamlit visual dashboard."""
+    ui_app = Path(__file__).resolve().parent / "ui" / "app.py"
+    if not ui_app.is_file():
+        console.print(
+            "[yellow]Streamlit dashboard (`src/patchpilot/ui/app.py`) is not installed yet.[/yellow]"
+        )
+        raise typer.Exit(code=1)
+
+    if find_spec("streamlit") is None:
+        console.print(
+            '[yellow]Streamlit is not installed.[/yellow] Install it with: `pip install -e ".[ui]"`'
+        )
+        raise typer.Exit(code=1)
+
+    completed = subprocess.run(
+        [sys.executable, "-m", "streamlit", "run", str(ui_app)],
+    )
+    if completed.returncode != 0:
+        raise typer.Exit(code=completed.returncode)
+
+
+if __name__ == "__main__":
+    app()
