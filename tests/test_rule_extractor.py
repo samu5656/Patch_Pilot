@@ -15,10 +15,11 @@ from patchpilot.config import (
     MissingAPIKeyError,
     ensure_clean_git,
     get_api_key,
+    get_base_url,
     load_config,
     write_default_config,
 )
-from patchpilot.llm_client import LLMClientError, generate_structured
+from patchpilot.llm_client import LLMClientError, _strip_json_fences, generate_structured
 from patchpilot.models import MigrationRule, ProjectConfig, RuleSet
 from patchpilot.rule_extractor import (
     ChangelogTruncatedWarning,
@@ -55,11 +56,34 @@ def test_config_write_and_load_roundtrip(tmp_path: Path) -> None:
         write_default_config(tmp_path, config=custom, force=False)
 
 
+def test_env_model_override_applies_to_defaults(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
+
+    # No .patchpilot.toml -> uses GEMINI_MODEL.
+    cfg_no_toml = load_config(tmp_path)
+    assert cfg_no_toml.model_name == "gemini-3.8-flash"
+
+    # Existing .patchpilot.toml with default gemini-2.5-flash -> overridden by GEMINI_MODEL.
+    (tmp_path / ".patchpilot.toml").write_text(
+        '[patchpilot]\nllm_provider = "gemini"\nmodel_name = "gemini-2.5-flash"\n',
+        encoding="utf-8",
+    )
+    cfg_old_default = load_config(tmp_path)
+    assert cfg_old_default.model_name == "gemini-3.8-flash"
+
+
 def test_get_api_key_missing_and_present(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    for var in (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "LOCAL_LLM_BASE_URL",
+        "LOCAL_LLM_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
     with pytest.raises(MissingAPIKeyError):
         get_api_key("gemini", repo_path=tmp_path)
@@ -221,6 +245,8 @@ def test_oversized_changelog_warns_when_truncated(tmp_path: Path, monkeypatch) -
 
 
 def test_llm_client_dispatch_with_mocked_sdks(monkeypatch) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("LOCAL_LLM_BASE_URL", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
     monkeypatch.setenv("OPENAI_API_KEY", "fake-openai-key")
 
@@ -282,3 +308,50 @@ def test_llm_client_rate_limit_error_is_actionable(monkeypatch) -> None:
 
     with pytest.raises(LLMClientError, match="rate limit or quota was reached"):
         generate_structured("sys", "usr", RuleSet, config=ProjectConfig())
+
+
+def test_local_llm_provider_config_and_dispatch(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("LOCAL_LLM_API_KEY", raising=False)
+    monkeypatch.setenv("LOCAL_LLM_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.setenv("LOCAL_LLM_MODEL", "qwen2.5-coder:14b")
+
+    assert get_api_key("local", repo_path=tmp_path) == "local"
+    assert get_base_url("local", repo_path=tmp_path) == "http://localhost:11434/v1"
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+    assert get_api_key("openai", repo_path=tmp_path) == "local"
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    (tmp_path / ".patchpilot.toml").write_text(
+        '[patchpilot]\nllm_provider = "local"\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(tmp_path)
+    assert cfg.model_name == "qwen2.5-coder:14b"
+
+    captured: dict[str, str] = {}
+
+    def fake_call_openai(
+        api_key, model_name, system_prompt, user_prompt, response_model, base_url=None
+    ):
+        captured["api_key"] = api_key
+        captured["model"] = model_name
+        captured["base_url"] = base_url or ""
+        return RuleSet(rules=[])
+
+    monkeypatch.setattr("patchpilot.llm_client._call_openai", fake_call_openai)
+    result = generate_structured("sys", "usr", RuleSet, config=cfg)
+    assert result.rules == []
+    assert captured == {
+        "api_key": "local",
+        "model": "qwen2.5-coder:14b",
+        "base_url": "http://localhost:11434/v1",
+    }
+
+    assert _strip_json_fences('```json\n{"rules": []}\n```') == '{"rules": []}'
+    assert _strip_json_fences('<think>reasoning here</think>\n{"rules": []}') == '{"rules": []}'
+
+    monkeypatch.setenv("LOCAL_LLM_BASE_URL", "127.0.0.1:5000")
+    assert get_base_url("local", repo_path=tmp_path) == "http://127.0.0.1:5000/v1"

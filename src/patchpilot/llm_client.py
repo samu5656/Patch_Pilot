@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import os
+import re
 from typing import TypeVar
 
 from pydantic import BaseModel
 
-from patchpilot.config import get_api_key
+from patchpilot.config import get_api_key, get_base_url
 from patchpilot.models import ProjectConfig
 
 T = TypeVar("T", bound=BaseModel)
@@ -48,11 +51,42 @@ def _actionable_error(provider: str, model_name: str, exc: Exception) -> str:
 
 
 def _resolve_model_name(provider: str, configured_model: str) -> str:
-    """Return `configured_model` or a sensible default for `provider`."""
+    """Return `configured_model`, env override, or a sensible default for `provider`."""
     cleaned = configured_model.strip()
-    if cleaned:
-        return cleaned
-    return "gemini-2.5-flash" if provider == "gemini" else "gpt-4o-mini"
+    if provider == "gemini":
+        env_model = os.getenv("GEMINI_MODEL", "").strip()
+        if env_model and cleaned in {"", "gemini-2.5-flash", "gemini-3.5-flash-lite"}:
+            return env_model
+        return cleaned or "gemini-3.5-flash-lite"
+
+    if provider == "local":
+        env_model = (os.getenv("LOCAL_LLM_MODEL") or os.getenv("OPENAI_MODEL") or "").strip()
+        if env_model and cleaned in {"", "gemini-2.5-flash", "gemini-3.5-flash-lite", "qwen2.5-coder:7b"}:
+            return env_model
+        if cleaned and cleaned not in {"gemini-2.5-flash", "gemini-3.5-flash-lite"}:
+            return cleaned
+        return env_model or "qwen2.5-coder:7b"
+
+    env_model = os.getenv("OPENAI_MODEL", "").strip()
+    if env_model and cleaned in {"", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gpt-4o-mini"}:
+        return env_model
+    return cleaned or "gpt-4o-mini"
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    """Strip `<think>` blocks, markdown code fences, and surrounding prose from JSON."""
+    cleaned = re.sub(
+        r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE
+    ).strip()
+    match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    if match:
+        cleaned = match.group(1).strip()
+    if not cleaned.startswith(("{", "[")):
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            cleaned = cleaned[start : end + 1]
+    return cleaned
 
 
 def _call_gemini(
@@ -94,28 +128,53 @@ def _call_openai(
     system_prompt: str,
     user_prompt: str,
     response_model: type[T],
+    base_url: str | None = None,
 ) -> T:
-    """Call OpenAI Chat Completions with Pydantic structured output parsing."""
+    """Call OpenAI or an OpenAI-compatible local LLM with structured JSON parsing."""
     from openai import OpenAI
 
-    client = OpenAI(api_key=api_key)
-    completion = client.chat.completions.parse(
+    client = OpenAI(api_key=api_key, base_url=base_url) if base_url else OpenAI(api_key=api_key)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    try:
+        completion = client.chat.completions.parse(
+            model=model_name,
+            temperature=0.0,
+            messages=messages,
+            response_format=response_model,
+        )
+        message = completion.choices[0].message
+        if message.parsed is not None:
+            return message.parsed
+        content = _strip_json_fences(message.content or "")
+        if content:
+            return response_model.model_validate_json(content)
+    except Exception:
+        # Cloud OpenAI always supports `.parse`; only fall back for local endpoints.
+        if not base_url:
+            raise
+
+    schema_json = json.dumps(response_model.model_json_schema(), indent=2)
+    fallback_system = (
+        f"{system_prompt}\n\n"
+        "Respond ONLY with valid JSON matching this JSON schema:\n"
+        f"{schema_json}"
+    )
+    fallback = client.chat.completions.create(
         model=model_name,
         temperature=0.0,
         messages=[
-            {"role": "system", "content": system_prompt},
+            {"role": "system", "content": fallback_system},
             {"role": "user", "content": user_prompt},
         ],
-        response_format=response_model,
     )
-    message = completion.choices[0].message
-    if message.parsed is not None:
-        return message.parsed
-
-    content = (message.content or "").strip()
-    if not content:
-        raise LLMClientError("OpenAI returned an empty response.")
-    return response_model.model_validate_json(content)
+    raw = _strip_json_fences(fallback.choices[0].message.content or "")
+    if not raw:
+        raise LLMClientError("Local LLM returned an empty response.")
+    return response_model.model_validate_json(raw)
 
 
 def generate_structured(
@@ -129,13 +188,23 @@ def generate_structured(
     provider = cfg.llm_provider.strip().lower()
     api_key = get_api_key(provider)
     model_name = _resolve_model_name(provider, cfg.model_name)
+    base_url = get_base_url(provider)
 
     try:
         if provider == "gemini":
             return _call_gemini(
                 api_key, model_name, system_prompt, user_prompt, response_model
             )
-        if provider == "openai":
+        if provider in {"openai", "local"}:
+            if base_url:
+                return _call_openai(
+                    api_key,
+                    model_name,
+                    system_prompt,
+                    user_prompt,
+                    response_model,
+                    base_url=base_url,
+                )
             return _call_openai(
                 api_key, model_name, system_prompt, user_prompt, response_model
             )
@@ -145,5 +214,5 @@ def generate_structured(
         raise LLMClientError(_actionable_error(provider, model_name, exc)) from exc
 
     raise LLMClientError(
-        f"Unsupported llm_provider: {cfg.llm_provider!r}. Expected 'gemini' or 'openai'."
+        f"Unsupported llm_provider: {cfg.llm_provider!r}. Expected 'gemini', 'openai', or 'local'."
     )

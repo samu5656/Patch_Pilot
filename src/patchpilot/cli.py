@@ -74,10 +74,19 @@ def main_callback(
     """PatchPilot CLI options."""
 
 
+def _load_dotenv_if_present(repo_path: Path) -> None:
+    """Load `<repo_path>/.env` and `<cwd>/.env` without walking into source directories."""
+    repo_env = repo_path.resolve() / ".env"
+    if repo_env.is_file():
+        load_dotenv(dotenv_path=repo_env, override=False)
+    cwd_env = Path.cwd() / ".env"
+    if cwd_env.is_file():
+        load_dotenv(dotenv_path=cwd_env, override=False)
+
+
 def _load_project_config(repo_path: Path) -> ProjectConfig:
     """Load `.patchpilot.toml` (delegating to Track A's `config.py` when present)."""
-    load_dotenv(repo_path / ".env", override=False)
-    load_dotenv(override=False)
+    _load_dotenv_if_present(repo_path)
 
     if find_spec("patchpilot.config") is not None:
         from patchpilot import config as config_mod
@@ -264,8 +273,14 @@ def _restore_snapshots(root: Path, snapshots: dict[str, str]) -> None:
 @app.command()
 def init(
     repo: Path = typer.Option(Path("."), "--repo", help="Target repository directory."),
-    provider: str = typer.Option("gemini", "--provider", help="LLM provider (gemini or openai)."),
-    model: str = typer.Option("gemini-2.5-flash", "--model", help="Default model name."),
+    provider: str = typer.Option(
+        "gemini", "--provider", help="LLM provider: gemini, openai, or local."
+    ),
+    model: str = typer.Option(
+        "",
+        "--model",
+        help="Default model name (or set GEMINI_MODEL / OPENAI_MODEL / LOCAL_LLM_MODEL).",
+    ),
     test_cmd: str = typer.Option("", "--test-cmd", help="Custom test command (default: pytest)."),
     force: bool = typer.Option(False, "--force", help="Overwrite existing .patchpilot.toml."),
 ) -> None:
@@ -275,12 +290,23 @@ def init(
         console.print(f"[red]Repository path not found:[/red] {root}")
         raise typer.Exit(code=1)
 
-    load_dotenv(root / ".env", override=False)
-    load_dotenv(override=False)
+    _load_dotenv_if_present(root)
+
+    normalized_provider = provider.strip().lower()
+    resolved_model = model.strip()
+    if not resolved_model:
+        if normalized_provider == "gemini":
+            resolved_model = os.getenv("GEMINI_MODEL", "").strip() or "gemini-3.5-flash-lite"
+        elif normalized_provider == "local":
+            resolved_model = (
+                os.getenv("LOCAL_LLM_MODEL") or os.getenv("OPENAI_MODEL") or ""
+            ).strip() or "qwen2.5-coder:7b"
+        else:
+            resolved_model = os.getenv("OPENAI_MODEL", "").strip() or "gpt-4o-mini"
 
     cfg = ProjectConfig(
         llm_provider=provider,
-        model_name=model,
+        model_name=resolved_model,
         test_command=test_cmd,
         exclude_dirs=list(DEFAULT_EXCLUDE_DIRS),
     )
@@ -298,8 +324,10 @@ def init(
     table.add_column("Check", style="cyan")
     table.add_column("Status", style="white")
     table.add_row("Config File", config_status)
+    local_url = (os.getenv("LOCAL_LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "").strip()
     table.add_row("GEMINI_API_KEY", "Set" if os.getenv("GEMINI_API_KEY") else "Not set")
     table.add_row("OPENAI_API_KEY", "Set" if os.getenv("OPENAI_API_KEY") else "Not set")
+    table.add_row("LOCAL_LLM_BASE_URL", local_url or "Not set")
     table.add_row("GITHUB_TOKEN", "Set" if os.getenv("GITHUB_TOKEN") else "Not set")
     table.add_row("Git Working Tree", git_status)
     console.print(table)
@@ -353,6 +381,7 @@ def graph(
 def scan(
     changelog: str = typer.Option(..., "--changelog", help="Changelog path, URL, or raw text."),
     repo: Path = typer.Option(Path("."), "--repo", help="Target repository directory."),
+    model: str | None = typer.Option(None, "--model", help="Override model name."),
     json_output: bool = typer.Option(False, "--json", help="Print output as JSON."),
 ) -> None:
     """Dry-run Stage 1 & 2: extract rules and map blast radius without editing files."""
@@ -362,6 +391,8 @@ def scan(
         raise typer.Exit(code=1)
 
     cfg = _load_project_config(root)
+    if model and model.strip():
+        cfg = cfg.model_copy(update={"model_name": model.strip()})
     try:
         extract_fn = _resolve_rule_extractor()
         rules = _invoke_extractor(extract_fn, changelog, cfg, root)
@@ -390,6 +421,7 @@ def execute_migration(
     changelog: str,
     dry_run: bool = False,
     yes: bool = False,
+    model: str | None = None,
     test_cmd: str | None = None,
     no_test: bool = False,
     create_pr: bool = False,
@@ -408,6 +440,8 @@ def execute_migration(
         return 1
 
     cfg = _load_project_config(root)
+    if model and model.strip():
+        cfg = cfg.model_copy(update={"model_name": model.strip()})
     effective_test_cmd = test_cmd if test_cmd is not None else (cfg.test_command or None)
     effective_sandbox = sandbox or cfg.sandbox_mode
 
@@ -590,6 +624,7 @@ def migrate(
         False, "--dry-run", help="Preview diffs in terminal without modifying files."
     ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    model: str | None = typer.Option(None, "--model", help="Override model name."),
     test_cmd: str | None = typer.Option(
         None, "--test-cmd", help="Override test command from .patchpilot.toml."
     ),
@@ -612,6 +647,7 @@ def migrate(
             changelog=changelog,
             dry_run=dry_run,
             yes=yes,
+            model=model,
             test_cmd=test_cmd,
             no_test=no_test,
             create_pr=pr,

@@ -93,7 +93,7 @@ class ProjectConfig(BaseModel):
     """Runtime settings loaded from .patchpilot.toml and defaults."""
 
     llm_provider: str = "gemini"
-    model_name: str = "gemini-2.5-flash"
+    model_name: str = "gemini-3.5-flash-lite"
     test_command: str = ""
     exclude_dirs: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDE_DIRS))
     max_retries: int = 3
