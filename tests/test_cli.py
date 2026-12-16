@@ -11,10 +11,13 @@ from typer.testing import CliRunner
 
 from patchpilot.cli import app
 from patchpilot.git_pr import (
+    GitPRError,
     build_pr_body,
     commit_changes,
     create_migration_branch,
+    get_current_branch,
     has_uncommitted_changes,
+    open_pull_request,
     parse_github_repo_slug,
 )
 from patchpilot.models import ImpactReport, MigrationRule, PatchResult, ProjectConfig
@@ -331,3 +334,95 @@ def test_git_pr_helpers_branch_commit_and_slug_parsing(tmp_path: Path) -> None:
     )
     assert "RULE-001" in body
     assert "`PASSED`" in body
+    assert get_current_branch(str(tmp_path)) == "patchpilot/test-branch"
+
+    try:
+        open_pull_request(
+            str(tmp_path),
+            branch_name="patchpilot/test-branch",
+            title="Test",
+            body=body,
+        )
+        raise AssertionError("Expected GitPRError when origin remote is missing")
+    except GitPRError as exc:
+        assert "No 'origin' remote" in str(exc)
+
+
+def test_cli_version_and_noop_patch_handling(tmp_path: Path, monkeypatch) -> None:
+    ver = runner.invoke(app, ["--version"])
+    assert ver.exit_code == 0
+    assert "PatchPilot 0.1.0" in ver.stdout
+
+    repo = _copy_sample_repo(tmp_path, init_git=True)
+    monkeypatch.setattr("patchpilot.cli._resolve_rule_extractor", lambda: _fake_extractor)
+
+    def noop_patcher(file_path, rules, error_context=None, config=None):
+        orig = Path(file_path).read_text(encoding="utf-8")
+        return PatchResult(
+            file_path=file_path,
+            original_code=orig,
+            updated_code=orig,
+            rule_ids_cited=[],
+            explanation="Already migrated.",
+        )
+
+    monkeypatch.setattr("patchpilot.cli._resolve_patch_file", lambda: noop_patcher)
+    res = runner.invoke(
+        app,
+        [
+            "migrate",
+            "--changelog",
+            str(repo / "changelog.txt"),
+            "--repo",
+            str(repo),
+            "--yes",
+        ],
+    )
+    assert res.exit_code == 0
+    assert "already match the target API" in res.stdout
+
+
+def test_cli_migrate_with_pr_flag_commits_and_opens_pr(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = _copy_sample_repo(tmp_path, init_git=True)
+
+    monkeypatch.setattr("patchpilot.cli._resolve_rule_extractor", lambda: _fake_extractor)
+    monkeypatch.setattr("patchpilot.cli._resolve_patch_file", lambda: _fake_patcher)
+    captured_pr: dict[str, str] = {}
+
+    def fake_open_pr(repo_path, branch_name, title, body, base_branch=None):
+        captured_pr["branch"] = branch_name
+        captured_pr["base"] = base_branch or ""
+        captured_pr["body"] = body
+        return "https://github.com/org/repo/pull/99"
+
+    monkeypatch.setattr("patchpilot.cli.open_pull_request", fake_open_pr)
+
+    res = runner.invoke(
+        app,
+        [
+            "migrate",
+            "--changelog",
+            str(repo / "changelog.txt"),
+            "--repo",
+            str(repo),
+            "--yes",
+            "--pr",
+            "--base",
+            "develop",
+        ],
+    )
+    assert res.exit_code == 0
+    assert "https://github.com/org/repo/pull/99" in res.stdout
+    assert captured_pr["base"] == "develop"
+    assert captured_pr["branch"].startswith("patchpilot/migrate-")
+    assert get_current_branch(str(repo)) == captured_pr["branch"]
+    patched_status = subprocess.run(
+        ["git", "status", "--porcelain", "--", "payment.py", "checkout.py"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert patched_status.stdout.strip() == ""

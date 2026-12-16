@@ -50,6 +50,14 @@ def has_uncommitted_changes(repo_path: str) -> bool:
     return bool(status.strip())
 
 
+def get_current_branch(repo_path: str) -> str:
+    """Return the active Git branch name (or HEAD commit SHA if detached)."""
+    root = Path(repo_path).resolve()
+    if not is_git_repo(str(root)):
+        raise GitPRError(f"Not a Git repository: {root}")
+    return _run_git(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+
+
 def parse_github_repo_slug(remote_url: str) -> str | None:
     """Extract `owner/repo` from HTTPS or SSH GitHub remote URLs."""
     cleaned = remote_url.strip()
@@ -169,12 +177,18 @@ def open_pull_request(
     if not is_git_repo(str(root)):
         raise GitPRError(f"Not a Git repository: {root}")
 
+    try:
+        remote_url = _run_git(root, ["remote", "get-url", "origin"])
+    except GitPRError as exc:
+        raise GitPRError(
+            "No 'origin' remote configured. Add a GitHub remote before using --pr."
+        ) from exc
+
     resolved_base = base_branch or _detect_base_branch(root)
     _run_git(root, ["push", "-u", "origin", branch_name])
 
     token = os.getenv("GITHUB_TOKEN", "").strip()
     if token:
-        remote_url = _run_git(root, ["remote", "get-url", "origin"])
         slug = parse_github_repo_slug(remote_url)
         if not slug:
             raise GitPRError(

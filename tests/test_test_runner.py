@@ -172,3 +172,27 @@ def test_extract_failing_files_and_docker_command_builder(tmp_path: Path) -> Non
 def test_run_tests_missing_repo_raises(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         run_tests(str(tmp_path / "missing_repo"))
+
+
+def test_run_and_heal_stops_immediately_when_no_tests_collected(tmp_path: Path) -> None:
+    # Empty directory -> pytest exits with code 5 ("no tests collected").
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    impact = ImpactReport(direct_files=["app.py"])
+    called = False
+
+    def should_not_be_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("patch_fn must not run when pytest collects 0 tests")
+
+    result, patches = run_and_heal(
+        str(tmp_path),
+        impact=impact,
+        rules=SAMPLE_RULES,
+        patch_fn=should_not_be_called,
+        max_retries=3,
+    )
+    assert result.passed is False
+    assert result.exit_code == 5
+    assert patches == []
+    assert called is False
