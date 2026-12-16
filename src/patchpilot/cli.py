@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import inspect
 import json
 import os
 import subprocess
@@ -73,7 +74,13 @@ def _load_project_config(repo_path: Path) -> ProjectConfig:
 
 
 def _write_config_file(repo_path: Path, cfg: ProjectConfig, force: bool) -> Path:
-    """Write `.patchpilot.toml` inside `repo_path`."""
+    """Write `.patchpilot.toml` inside `repo_path` (delegating to `config.py` when present)."""
+    if find_spec("patchpilot.config") is not None:
+        from patchpilot import config as config_mod
+
+        if hasattr(config_mod, "write_default_config"):
+            return config_mod.write_default_config(repo_path, config=cfg, force=force)
+
     target = repo_path / ".patchpilot.toml"
     if target.exists() and not force:
         raise FileExistsError(f"{target} already exists (pass --force to overwrite).")
@@ -90,6 +97,30 @@ def _write_config_file(repo_path: Path, cfg: ProjectConfig, force: bool) -> Path
     )
     target.write_text(content, encoding="utf-8")
     return target
+
+
+def _invoke_extractor(
+    extract_fn: RuleExtractorFn,
+    changelog: str,
+    cfg: ProjectConfig,
+    root: Path,
+) -> list[MigrationRule]:
+    """Call `extract_fn`, forwarding `repo_path=root` when supported."""
+    params = inspect.signature(extract_fn).parameters
+    if "repo_path" in params:
+        return extract_fn(changelog, config=cfg, repo_path=root)  # type: ignore[call-arg]
+    return extract_fn(changelog, config=cfg)
+
+
+def _normalize_repo_rel(file_path: str, root: Path) -> str:
+    """Normalize a file path to a repo-relative POSIX string when inside `root`."""
+    path = Path(file_path)
+    if path.is_absolute():
+        try:
+            return path.resolve().relative_to(root).as_posix()
+        except ValueError:
+            return path.as_posix()
+    return path.as_posix()
 
 
 def _resolve_rule_extractor() -> RuleExtractorFn:
@@ -295,7 +326,7 @@ def scan(
     cfg = _load_project_config(root)
     try:
         extract_fn = _resolve_rule_extractor()
-        rules = extract_fn(changelog, config=cfg)
+        rules = _invoke_extractor(extract_fn, changelog, cfg, root)
     except Exception as exc:
         console.print(f"[red]Scan failed:[/red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -353,7 +384,7 @@ def execute_migration(
     patcher = patch_fn or _resolve_patch_file()
 
     console.print("[bold cyan][Stage 1: Extractor][/bold cyan] Extracting migration rules...")
-    rules = extractor(changelog, config=cfg)
+    rules = _invoke_extractor(extractor, changelog, cfg, root)
     if not rules:
         console.print("[yellow]No breaking migration rules extracted. Nothing to do.[/yellow]")
         return 0
@@ -411,16 +442,41 @@ def execute_migration(
         console.print(
             "[bold cyan][Stage 4: Verifier][/bold cyan] Running test suite & self-healing loop..."
         )
+
+        def patch_with_config(
+            file_path: str,
+            patch_rules: list[MigrationRule],
+            error_context: str | None = None,
+            config: ProjectConfig | None = None,
+        ) -> PatchResult:
+            return patcher(
+                file_path,
+                patch_rules,
+                error_context=error_context,
+                config=config or cfg,
+            )
+
         try:
-            test_result, healed_patches = heal_fn(
+            test_result, raw_healed = heal_fn(
                 str(root),
                 impact=impact,
                 rules=rules,
-                patch_fn=patcher,
+                patch_fn=patch_with_config,
                 test_command=effective_test_cmd,
                 max_retries=cfg.max_retries,
                 sandbox_mode=effective_sandbox,
             )
+            healed_patches = [
+                PatchResult(
+                    file_path=_normalize_repo_rel(p.file_path, root),
+                    original_code=p.original_code,
+                    updated_code=p.updated_code,
+                    unified_diff=p.unified_diff,
+                    rule_ids_cited=p.rule_ids_cited,
+                    explanation=p.explanation,
+                )
+                for p in raw_healed
+            ]
         except Exception as exc:
             _restore_snapshots(root, stage3_snapshots)
             console.print(f"[red]Verification crashed; rolled back Stage 3 edits:[/red] {exc}")
