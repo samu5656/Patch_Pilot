@@ -22,6 +22,7 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.tree import Tree
 
+from patchpilot import __version__
 from patchpilot.code_graph import analyze_impact, build_dependency_graph
 from patchpilot.git_pr import (
     GitPRError,
@@ -50,6 +51,27 @@ app = typer.Typer(
     add_completion=False,
 )
 console = Console()
+
+
+def _version_callback(value: bool) -> None:
+    """Print PatchPilot version and exit."""
+    if value:
+        typer.echo(f"PatchPilot {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main_callback(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show PatchPilot version and exit.",
+    ),
+) -> None:
+    """PatchPilot CLI options."""
 
 
 def _load_project_config(repo_path: Path) -> ProjectConfig:
@@ -206,12 +228,28 @@ def _compute_diff_text(patch: PatchResult) -> str:
     )
 
 
+def _diff_stats(diff_text: str) -> tuple[int, int]:
+    """Count added and removed lines in a unified diff string."""
+    added = 0
+    removed = 0
+    for line in diff_text.splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            added += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            removed += 1
+    return added, removed
+
+
 def _render_patch_preview(patches: list[PatchResult]) -> None:
     """Render unified diffs and rule citations for proposed patches."""
     for patch in patches:
-        diff_text = _compute_diff_text(patch) or "(no changes)"
+        diff_text = _compute_diff_text(patch)
+        if not diff_text.strip():
+            console.print(f"[dim]{patch.file_path}: no changes needed.[/dim]")
+            continue
+        added, removed = _diff_stats(diff_text)
         cited = ", ".join(patch.rule_ids_cited) or "N/A"
-        header = f"{patch.file_path} | Rules: {cited}"
+        header = f"{patch.file_path} | Rules: {cited} | +{added}/-{removed}"
         console.print(Panel(Syntax(diff_text, "diff", theme="ansi_dark"), title=header))
         if patch.explanation:
             console.print(f"  [dim]Why:[/dim] {patch.explanation}")
@@ -355,6 +393,7 @@ def execute_migration(
     test_cmd: str | None = None,
     no_test: bool = False,
     create_pr: bool = False,
+    base_branch: str | None = None,
     allow_dirty: bool = False,
     sandbox: str | None = None,
     extract_fn: RuleExtractorFn | None = None,
@@ -419,6 +458,12 @@ def execute_migration(
         )
 
     _render_patch_preview(direct_patches)
+    changed_direct_patches = [
+        p for p in direct_patches if p.updated_code != p.original_code
+    ]
+    if not changed_direct_patches:
+        console.print("[green]All flagged files already match the target API.[/green]")
+        return 0
 
     if dry_run:
         console.print("[yellow]Dry run complete. Zero files were modified.[/yellow]")
@@ -430,7 +475,7 @@ def execute_migration(
 
     # Snapshot Stage 3 direct targets before touching disk so we can roll back cleanly.
     stage3_snapshots: dict[str, str] = {}
-    for patch in direct_patches:
+    for patch in changed_direct_patches:
         target = root / patch.file_path
         stage3_snapshots[patch.file_path] = target.read_text(encoding="utf-8")
         target.write_text(patch.updated_code, encoding="utf-8")
@@ -484,18 +529,24 @@ def execute_migration(
 
         if not test_result.passed:
             _restore_snapshots(root, stage3_snapshots)
+            if test_result.exit_code == 5:
+                console.print(
+                    "[red]Pytest found no tests in repository (exit code 5). "
+                    "Rolled back edits. Add tests or re-run with --no-test.[/red]"
+                )
+                return 1
             console.print(
                 "[red]Tests failed after max retries. Rolled back all edits.[/red]\n"
                 f"{test_result.stdout}\n{test_result.stderr}"
             )
             return 1
 
-    all_patches = [*direct_patches, *healed_patches]
+    all_patches = [*changed_direct_patches, *healed_patches]
     summary = Table(title="Migration Complete")
     summary.add_column("File", style="cyan")
     summary.add_column("Phase", style="yellow")
     summary.add_column("Citations", style="green")
-    for p in direct_patches:
+    for p in changed_direct_patches:
         summary.add_row(p.file_path, "Direct Patch", ", ".join(p.rule_ids_cited) or "-")
     for p in healed_patches:
         summary.add_row(p.file_path, "Self-Healed", ", ".join(p.rule_ids_cited) or "traceback")
@@ -509,17 +560,19 @@ def execute_migration(
         try:
             create_migration_branch(str(root), branch_name)
             changed_files = sorted({p.file_path for p in all_patches})
-            commit_changes(
+            sha = commit_changes(
                 str(root),
                 message="chore: migrate deprecated API calls via PatchPilot",
                 files=changed_files,
             )
+            console.print(f"  Committed [cyan]{sha}[/cyan] on branch [cyan]{branch_name}[/cyan]")
             pr_body = build_pr_body(rules, impact, all_patches, test_result)
             pr_url = open_pull_request(
                 str(root),
                 branch_name=branch_name,
                 title="PatchPilot: Verified API Migration",
                 body=pr_body,
+                base_branch=base_branch,
             )
             console.print(f"[bold green]Pull Request opened:[/bold green] {pr_url}")
         except GitPRError as exc:
@@ -542,6 +595,9 @@ def migrate(
     ),
     no_test: bool = typer.Option(False, "--no-test", help="Skip Stage 4 test verification."),
     pr: bool = typer.Option(False, "--pr", help="Commit and open a GitHub Pull Request."),
+    base: str | None = typer.Option(
+        None, "--base", help="Base branch for the Pull Request when --pr is set."
+    ),
     allow_dirty: bool = typer.Option(
         False, "--allow-dirty", help="Allow running with uncommitted Git changes."
     ),
@@ -559,6 +615,7 @@ def migrate(
             test_cmd=test_cmd,
             no_test=no_test,
             create_pr=pr,
+            base_branch=base,
             allow_dirty=allow_dirty,
             sandbox=sandbox,
         )

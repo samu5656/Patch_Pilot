@@ -40,6 +40,7 @@ def _build_command(test_command: str | None, sandbox_mode: str, root: Path) -> l
         parts = [sys.executable, "-m", "pytest", *parts[1:]]
 
     if sandbox_mode == "docker":
+        mount_path = root.resolve().as_posix()
         return [
             "docker",
             "run",
@@ -47,7 +48,7 @@ def _build_command(test_command: str | None, sandbox_mode: str, root: Path) -> l
             "--network",
             "none",
             "-v",
-            f"{root}:/app",
+            f"{mount_path}:/app",
             "-w",
             "/app",
             "python:3.11-slim",
@@ -145,6 +146,11 @@ def run_tests(
         )
 
     combined = f"{completed.stdout}\n{completed.stderr}"
+    stderr_text = completed.stderr
+    if sandbox_mode == "docker" and completed.returncode in {125, 127}:
+        hint = "Ensure Docker daemon is running and `python:3.11-slim` is available."
+        stderr_text = f"{stderr_text.rstrip()}\n{hint}".strip()
+
     failing_files = (
         [] if completed.returncode == 0 else extract_failing_files(combined, str(root))
     )
@@ -152,7 +158,7 @@ def run_tests(
         passed=completed.returncode == 0,
         exit_code=completed.returncode,
         stdout=completed.stdout,
-        stderr=completed.stderr,
+        stderr=stderr_text,
         failing_files=failing_files,
     )
 
@@ -221,6 +227,13 @@ def run_and_heal(
         timeout=timeout,
     )
     if last_result.passed:
+        return last_result, applied_patches
+
+    # Pytest exit code 5 means no tests were collected; retrying LLM edits won't help.
+    if last_result.exit_code == 5:
+        logger.warning(
+            "[Stage 4: Verifier] Pytest collected 0 tests (exit code 5); skipping self-heal."
+        )
         return last_result, applied_patches
 
     for attempt in range(1, max_retries + 1):
