@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "patchpilot"
+version = "0.1.0"
+description = "Autonomous API migration and test-verified code patching CLI"
+readme = "project_architecture_overview.md"
+requires-python = ">=3.11"
+dependencies = [
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+    "pydantic>=2.0.0",
+    "httpx>=0.27.0",
+    "beautifulsoup4>=4.12.0",
+    "networkx>=3.2",
+    "google-genai>=1.0.0",
+    "openai>=1.40.0",
+    "python-dotenv>=1.0.0",
+    "pytest>=8.0.0",
+    "PyGithub>=2.3.0",
+]
+
+[project.optional-dependencies]
+ui = [
+    "streamlit>=1.35.0",
+]
+
+[project.scripts]
+patchpilot = "patchpilot.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "sample_repo"]
+pythonpath = ["src"]

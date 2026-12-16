@@ -1,0 +1,11 @@
+Payments SDK v2.0.0 Migration Guide
+====================================
+
+Breaking Changes:
+1. `charge_card(amount)` has been removed in v2.0.0 and replaced by
+   `create_payment(amount_cents=..., currency="USD")` from `fake_sdk`.
+2. `amount` is no longer passed as dollars (float); convert it to integer cents
+   using `int(round(amount * 100))` and pass `currency="USD"`.
+3. Return value change: `charge_card` previously returned `True` (bool).
+   `create_payment` now returns a dictionary `{"status": "ok", "id": "..."}`.
+   Callers checking `is True` must be updated to check `result.get("status") == "ok"`.
