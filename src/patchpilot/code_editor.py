@@ -44,6 +44,15 @@ Strict Rules:
    and do NOT remove or alter unrelated comments and docstrings.
 3. Return the complete updated Python file in `updated_code` with valid Python syntax.
 4. Cite every applied rule ID in `rule_ids_cited` and write a concise `explanation`.
+
+Multi-file migration rules:
+- Each request edits exactly the single target file named in the user prompt.
+- Apply the relevant part of every rule that affects this file, including related
+  imports, argument conversions, and return-value handling.
+- Keep this file compatible with the replacement API described by the rules; do not
+  assume other files have already been edited and do not claim the whole repository
+  migration is complete.
+- Never return edits for another file. Other files are patched in separate requests.
 """
 
 

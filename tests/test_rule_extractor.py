@@ -20,7 +20,11 @@ from patchpilot.config import (
 )
 from patchpilot.llm_client import LLMClientError, generate_structured
 from patchpilot.models import MigrationRule, ProjectConfig, RuleSet
-from patchpilot.rule_extractor import clean_html_to_text, extract_rules
+from patchpilot.rule_extractor import (
+    ChangelogTruncatedWarning,
+    clean_html_to_text,
+    extract_rules,
+)
 
 
 SAMPLE_CHANGELOG = Path(__file__).resolve().parent.parent / "sample_repo" / "changelog.txt"
@@ -68,6 +72,10 @@ def test_get_api_key_missing_and_present(tmp_path: Path, monkeypatch) -> None:
 
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-key-123")
     assert get_api_key("gemini", repo_path=tmp_path) == "dummy-key-123"
+
+    monkeypatch.setenv("OPENAI_API_KEY", "your_openai_api_key_here")
+    with pytest.raises(MissingAPIKeyError, match="Replace the example placeholder"):
+        get_api_key("openai", repo_path=tmp_path)
 
 
 def test_ensure_clean_git_blocks_dirty_tree(tmp_path: Path) -> None:
@@ -194,6 +202,24 @@ def test_clean_html_and_invalid_inputs(tmp_path: Path) -> None:
         extract_rules(str(tmp_path / "does_not_exist.txt"), repo_path=tmp_path)
 
 
+def test_oversized_changelog_warns_when_truncated(tmp_path: Path, monkeypatch) -> None:
+    captured: dict[str, str] = {}
+
+    def fake_generate(system_prompt, user_prompt, response_model, config=None):
+        captured["prompt"] = user_prompt
+        return RuleSet(rules=[])
+
+    monkeypatch.setattr("patchpilot.rule_extractor.generate_structured", fake_generate)
+    oversized = "A" * 60_100
+
+    with pytest.warns(ChangelogTruncatedWarning, match="Later release notes may be missed"):
+        extract_rules(oversized, repo_path=tmp_path)
+
+    assert len(captured["prompt"]) < 60_100
+    assert "A" * 60_000 in captured["prompt"]
+    assert "A" * 60_001 not in captured["prompt"]
+
+
 def test_llm_client_dispatch_with_mocked_sdks(monkeypatch) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
     monkeypatch.setenv("OPENAI_API_KEY", "fake-openai-key")
@@ -241,3 +267,18 @@ def test_llm_client_dispatch_with_mocked_sdks(monkeypatch) -> None:
     )
     with pytest.raises(LLMClientError):
         generate_structured("sys", "usr", RuleSet, config=ProjectConfig(llm_provider="gemini"))
+
+
+def test_llm_client_rate_limit_error_is_actionable(monkeypatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+
+    class FakeRateLimitError(RuntimeError):
+        status_code = 429
+
+    def raise_rate_limit(*args, **kwargs):
+        raise FakeRateLimitError("quota exhausted")
+
+    monkeypatch.setattr("patchpilot.llm_client._call_gemini", raise_rate_limit)
+
+    with pytest.raises(LLMClientError, match="rate limit or quota was reached"):
+        generate_structured("sys", "usr", RuleSet, config=ProjectConfig())

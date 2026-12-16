@@ -157,3 +157,49 @@ def test_patch_file_includes_error_context_and_supports_snapshot_rollback(
 def test_patch_file_missing_target_raises(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         patch_file(str(tmp_path / "missing.py"), rules=[SAMPLE_RULE])
+
+
+def test_patch_file_handles_each_file_in_a_multi_file_migration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    payment = tmp_path / "payment.py"
+    checkout = tmp_path / "checkout.py"
+    payment.write_text("def pay(amount):\n    return charge_card(amount)\n", encoding="utf-8")
+    checkout.write_text(
+        "def approved(result):\n    return result is True\n", encoding="utf-8"
+    )
+    prompts: list[tuple[str, str]] = []
+
+    def fake_generate(system_prompt, user_prompt, response_model, config=None):
+        prompts.append((system_prompt, user_prompt))
+        if "payment.py" in user_prompt:
+            return _LLMPatchPayload(
+                updated_code=(
+                    "def pay(amount):\n"
+                    "    return create_payment(amount_cents=int(amount * 100))\n"
+                ),
+                rule_ids_cited=["RULE-001"],
+                explanation="Updated the legacy API call in this file.",
+            )
+        return _LLMPatchPayload(
+            updated_code=(
+                'def approved(result):\n'
+                '    return isinstance(result, dict) and result.get("status") == "ok"\n'
+            ),
+            rule_ids_cited=["RULE-001"],
+            explanation="Updated return-value handling in this file.",
+        )
+
+    monkeypatch.setattr("patchpilot.code_editor.generate_structured", fake_generate)
+
+    payment_patch = patch_file(str(payment), rules=[SAMPLE_RULE])
+    checkout_patch = patch_file(str(checkout), rules=[SAMPLE_RULE])
+
+    assert "create_payment" in payment_patch.updated_code
+    assert 'result.get("status")' in checkout_patch.updated_code
+    assert len(prompts) == 2
+    assert all("single target file" in system for system, _ in prompts)
+    assert all("Target file:" in prompt for _, prompt in prompts)
+    # Both calls only produce previews; neither file is changed before approval.
+    assert "charge_card" in payment.read_text(encoding="utf-8")
+    assert "result is True" in checkout.read_text(encoding="utf-8")

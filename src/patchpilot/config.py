@@ -24,6 +24,16 @@ class GitDirtyError(ConfigError):
     """Raised when a Git repository has uncommitted changes and `allow_dirty=False`."""
 
 
+def _is_placeholder_secret(value: str) -> bool:
+    """Detect common template values so they are not sent to provider APIs."""
+    normalized = value.strip().lower()
+    return (
+        not normalized
+        or normalized.startswith(("your_", "your-", "replace_me", "replace-me"))
+        or normalized in {"changeme", "change_me", "example", "placeholder"}
+    )
+
+
 def load_env_files(repo_path: Path | None = None) -> None:
     """Load environment variables from `<repo_path>/.env` and current `.env`."""
     if repo_path is not None:
@@ -85,19 +95,21 @@ def get_api_key(provider: str, repo_path: str | Path | None = None) -> str:
 
     if normalized == "gemini":
         key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
-        if not key:
+        if _is_placeholder_secret(key):
             raise MissingAPIKeyError(
-                "Missing GEMINI_API_KEY. Copy `.env.example` to `.env` or export "
-                "GEMINI_API_KEY before running PatchPilot with provider='gemini'."
+                "A usable Gemini API key is not configured. Set GEMINI_API_KEY (or "
+                "GOOGLE_API_KEY) in the repository's `.env` file or your environment. "
+                "Replace the example placeholder with a real key before running PatchPilot."
             )
         return key
 
     if normalized == "openai":
         key = (os.getenv("OPENAI_API_KEY") or "").strip()
-        if not key:
+        if _is_placeholder_secret(key):
             raise MissingAPIKeyError(
-                "Missing OPENAI_API_KEY. Copy `.env.example` to `.env` or export "
-                "OPENAI_API_KEY before running PatchPilot with provider='openai'."
+                "A usable OpenAI API key is not configured. Set OPENAI_API_KEY in the "
+                "repository's `.env` file or your environment. Replace the example "
+                "placeholder with a real key before running PatchPilot."
             )
         return key
 

@@ -16,6 +16,37 @@ class LLMClientError(RuntimeError):
     """Raised when an LLM request fails or returns an unparseable response."""
 
 
+def _actionable_error(provider: str, model_name: str, exc: Exception) -> str:
+    """Translate common provider failures into a useful next step."""
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    try:
+        status = int(status)
+    except (TypeError, ValueError):
+        status = None
+
+    prefix = f"LLM request failed for provider={provider!r}, model={model_name!r}."
+    error_text = f"{type(exc).__name__} {exc}".lower()
+    is_rate_limit = status == 429 or any(
+        marker in error_text
+        for marker in ("rate limit", "ratelimit", "resource_exhausted", "quota")
+    )
+    if is_rate_limit:
+        return (
+            f"{prefix} The provider rate limit or quota was reached. Wait briefly, "
+            "check the provider's quota, then retry."
+        )
+    if status in {401, 403}:
+        return (
+            f"{prefix} The provider rejected the credentials or model access. Check "
+            f"the {provider} API key and that the account can use {model_name!r}."
+        )
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+        return f"{prefix} The request timed out. Check the network and retry."
+    if isinstance(exc, ConnectionError) or "connection" in type(exc).__name__.lower():
+        return f"{prefix} Could not connect to the provider. Check the network and retry."
+    return f"{prefix} Check the provider status, model name, and request details: {exc}"
+
+
 def _resolve_model_name(provider: str, configured_model: str) -> str:
     """Return `configured_model` or a sensible default for `provider`."""
     cleaned = configured_model.strip()
@@ -111,9 +142,7 @@ def generate_structured(
     except LLMClientError:
         raise
     except Exception as exc:
-        raise LLMClientError(
-            f"LLM request failed for provider={provider!r}, model={model_name!r}: {exc}"
-        ) from exc
+        raise LLMClientError(_actionable_error(provider, model_name, exc)) from exc
 
     raise LLMClientError(
         f"Unsupported llm_provider: {cfg.llm_provider!r}. Expected 'gemini' or 'openai'."

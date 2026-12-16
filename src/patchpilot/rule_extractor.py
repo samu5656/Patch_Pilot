@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import warnings
 from pathlib import Path
 
 import httpx
@@ -33,6 +34,10 @@ For each breaking change, produce a MigrationRule with:
 Do not invent rules that are not supported by the text. If there are no breaking changes,
 return an empty rules list.
 """
+
+
+class ChangelogTruncatedWarning(UserWarning):
+    """The changelog exceeded the supported prompt size and was truncated."""
 
 
 def clean_html_to_text(html: str) -> str:
@@ -108,10 +113,15 @@ def extract_rules(
         raise ValueError("Cleaned changelog text is empty.")
 
     if len(text) > _MAX_CHANGELOG_CHARS:
+        warning_message = (
+            f"Changelog has {len(text):,} characters; PatchPilot sends only the first "
+            f"{_MAX_CHANGELOG_CHARS:,} characters to the model. Later release notes "
+            "may be missed. Split the changelog into smaller sections and scan each one."
+        )
+        warnings.warn(warning_message, ChangelogTruncatedWarning, stacklevel=2)
         logger.warning(
-            "[Stage 1: Extractor] Changelog length (%d chars) exceeds limit; truncating to %d chars.",
-            len(text),
-            _MAX_CHANGELOG_CHARS,
+            "[Stage 1: Extractor] %s",
+            warning_message,
         )
         text = text[:_MAX_CHANGELOG_CHARS]
 
