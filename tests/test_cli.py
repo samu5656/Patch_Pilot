@@ -471,3 +471,66 @@ def test_cli_migrate_forwards_sandbox_image_option(tmp_path: Path, monkeypatch) 
         "sandbox_mode": "docker",
         "sandbox_image": "custom/sandbox:v1",
     }
+
+
+def test_open_pull_request_pushes_branch_and_calls_pygithub(
+    tmp_path: Path, monkeypatch
+) -> None:
+    work = _copy_sample_repo(tmp_path, init_git=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/org/patchpilot-demo-target.git"],
+        cwd=work,
+        check=True,
+        capture_output=True,
+    )
+
+    create_migration_branch(str(work), "patchpilot/live-pr-test")
+    (work / "payment.py").write_text("# migrated\n", encoding="utf-8")
+    commit_changes(str(work), "chore: test pr push", files=["payment.py"])
+
+    from patchpilot import git_pr
+
+    real_run_git = git_pr._run_git
+    pushed_args: list[list[str]] = []
+
+    def spy_run_git(repo_path, args):
+        if args and args[0] == "push":
+            pushed_args.append(list(args))
+            return ""
+        return real_run_git(repo_path, args)
+
+    captured_pr: dict[str, str] = {}
+
+    class FakeRepo:
+        def create_pull(self, *, title, body, head, base):
+            captured_pr.update({"title": title, "body": body, "head": head, "base": base})
+            return type(
+                "PR",
+                (),
+                {"html_url": "https://github.com/org/patchpilot-demo-target/pull/1"},
+            )()
+
+    class FakeGithub:
+        def __init__(self, auth=None):
+            self.auth = auth
+
+        def get_repo(self, slug):
+            captured_pr["slug"] = slug
+            return FakeRepo()
+
+    monkeypatch.setenv("GITHUB_TOKEN", "fake-gh-token")
+    monkeypatch.setattr("patchpilot.git_pr._run_git", spy_run_git)
+    monkeypatch.setattr("github.Github", FakeGithub)
+
+    pr_url = open_pull_request(
+        str(work),
+        branch_name="patchpilot/live-pr-test",
+        title="PatchPilot: Verified API Migration",
+        body="## Summary\n- `PASSED`",
+        base_branch="main",
+    )
+    assert pr_url == "https://github.com/org/patchpilot-demo-target/pull/1"
+    assert pushed_args == [["push", "-u", "origin", "patchpilot/live-pr-test"]]
+    assert captured_pr["slug"] == "org/patchpilot-demo-target"
+    assert captured_pr["head"] == "patchpilot/live-pr-test"
+    assert captured_pr["base"] == "main"

@@ -25,6 +25,10 @@ def test_analyze_impact_on_sample_repo() -> None:
     assert "payment.py" in report.reasons["checkout.py"]
     assert "payment.py" in report.reasons["test_app.py"]
 
+    sig_report = analyze_impact(str(SAMPLE_REPO), target_symbols=["charge_card(amount)"])
+    assert sig_report.direct_files == ["payment.py"]
+    assert sig_report.downstream_files == ["checkout.py"]
+
 
 def test_ignores_excluded_directories(tmp_path: Path) -> None:
     (tmp_path / "app.py").write_text("print('clean')\n", encoding="utf-8")
@@ -183,3 +187,55 @@ def test_build_dependency_graph_and_missing_repo(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError):
         analyze_impact(str(tmp_path / "does_not_exist"), target_symbols=["charge_card"])
+
+
+def test_tree_sitter_js_ts_blast_radius(tmp_path: Path) -> None:
+    (tmp_path / "payment.ts").write_text(
+        'import { chargeCard as oldCharge } from "./sdk";\n'
+        "export function pay(amount: number) {\n"
+        "  return oldCharge(amount);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "checkout.tsx").write_text(
+        'import { pay } from "./payment";\n'
+        "export function CheckoutButton() { return pay(50); }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "legacy.js").write_text(
+        'const { pay } = require("./payment");\n'
+        "module.exports = () => pay(10);\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "checkout.test.ts").write_text(
+        'import { CheckoutButton } from "./checkout";\n'
+        "test('ok', () => CheckoutButton());\n",
+        encoding="utf-8",
+    )
+
+    report = analyze_impact(str(tmp_path), target_symbols=["chargeCard"])
+
+    assert report.direct_files == ["payment.ts"]
+    assert report.downstream_files == ["checkout.tsx", "legacy.js"]
+    assert report.test_files == ["checkout.test.ts"]
+    assert report.symbol_locations["payment.ts"] == [3]
+
+
+def test_detects_http_endpoint_strings_in_python_and_ts(tmp_path: Path) -> None:
+    (tmp_path / "payment_client.py").write_text(
+        'def charge(client, amount: int):\n    return client.post("/v1/charges", json={"amount": amount})\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "checkout.py").write_text(
+        "from payment_client import charge\ndef run(c): return charge(c, 100)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "invoice.py").write_text(
+        "from payment_client import charge\ndef bill(c): return charge(c, 200)\n",
+        encoding="utf-8",
+    )
+
+    report = analyze_impact(str(tmp_path), target_symbols=["POST /v1/charges"])
+    assert report.direct_files == ["payment_client.py"]
+    assert report.downstream_files == ["checkout.py", "invoice.py"]
+    assert report.symbol_locations["payment_client.py"] == [2]

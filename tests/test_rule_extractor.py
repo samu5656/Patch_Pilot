@@ -22,16 +22,18 @@ from patchpilot.config import (
 from patchpilot.llm_client import LLMClientError, _strip_json_fences, generate_structured
 from patchpilot.models import MigrationRule, ProjectConfig, RuleSet
 from patchpilot.rule_extractor import (
-    ChangelogTruncatedWarning,
     clean_html_to_text,
     extract_rules,
+    split_changelog_chunks,
 )
 
 
 SAMPLE_CHANGELOG = Path(__file__).resolve().parent.parent / "sample_repo" / "changelog.txt"
 
 
-def test_config_write_and_load_roundtrip(tmp_path: Path) -> None:
+def test_config_write_and_load_roundtrip(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PATCHPILOT_PROVIDER", raising=False)
     default_cfg = load_config(tmp_path)
     assert default_cfg.llm_provider == "gemini"
     assert default_cfg.max_retries == 3
@@ -60,6 +62,7 @@ def test_config_write_and_load_roundtrip(tmp_path: Path) -> None:
 
 def test_env_model_override_applies_to_defaults(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PATCHPILOT_PROVIDER", raising=False)
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
 
     # No .patchpilot.toml -> uses GEMINI_MODEL.
@@ -228,22 +231,60 @@ def test_clean_html_and_invalid_inputs(tmp_path: Path) -> None:
         extract_rules(str(tmp_path / "does_not_exist.txt"), repo_path=tmp_path)
 
 
-def test_oversized_changelog_warns_when_truncated(tmp_path: Path, monkeypatch) -> None:
-    captured: dict[str, str] = {}
+def test_oversized_changelog_chunks_by_headings_and_deduplicates(
+    tmp_path: Path, monkeypatch
+) -> None:
+    prompts: list[str] = []
 
     def fake_generate(system_prompt, user_prompt, response_model, config=None):
-        captured["prompt"] = user_prompt
-        return RuleSet(rules=[])
+        prompts.append(user_prompt)
+        if "Section 1" in user_prompt and "charge_card" in user_prompt:
+            return RuleSet(
+                rules=[
+                    MigrationRule(
+                        rule_id="RULE-001",
+                        old_symbol="charge_card",
+                        new_symbol="create_payment",
+                        transformation_logic="Convert amount to cents.",
+                        source_quote="charge_card removed",
+                    )
+                ]
+            )
+        return RuleSet(
+            rules=[
+                # Duplicate rule across chunks + a late-section rule near the bottom.
+                MigrationRule(
+                    rule_id="RULE-001",
+                    old_symbol="charge_card",
+                    new_symbol="create_payment",
+                    transformation_logic="Convert amount to cents.",
+                    source_quote="charge_card removed",
+                ),
+                MigrationRule(
+                    rule_id="RULE-002",
+                    old_symbol="refund_card",
+                    new_symbol="create_refund",
+                    transformation_logic="Use create_refund(payment_id).",
+                    source_quote="refund_card removed in v2",
+                ),
+            ]
+        )
 
     monkeypatch.setattr("patchpilot.rule_extractor.generate_structured", fake_generate)
-    oversized = "A" * 60_100
 
-    with pytest.warns(ChangelogTruncatedWarning, match="Later release notes may be missed"):
-        extract_rules(oversized, repo_path=tmp_path)
+    sec1 = "## Section 1: Payments\ncharge_card is deprecated.\n" + ("details\n" * 3000)
+    sec2 = "## Section 2: Refunds\nrefund_card is replaced by create_refund.\n" + ("notes\n" * 3000)
+    oversized = f"{sec1}\n\n{sec2}"
+    assert len(oversized) > 40_000
 
-    assert len(captured["prompt"]) < 60_100
-    assert "A" * 60_000 in captured["prompt"]
-    assert "A" * 60_001 not in captured["prompt"]
+    chunks = split_changelog_chunks(oversized, max_chunk_chars=18_000)
+    assert len(chunks) >= 2
+    assert all(len(c) <= 18_000 for c in chunks)
+
+    rules = extract_rules(oversized, repo_path=tmp_path)
+    assert len(prompts) == len(chunks)
+    assert [r.old_symbol for r in rules] == ["charge_card", "refund_card"]
+    assert [r.rule_id for r in rules] == ["RULE-001", "RULE-002"]
 
 
 def test_llm_client_dispatch_with_mocked_sdks(monkeypatch) -> None:

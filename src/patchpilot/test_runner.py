@@ -8,25 +8,56 @@ downstream files until tests pass or `max_retries` is exhausted.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from patchpilot.models import ImpactReport, MigrationRule, PatchResult, TestResult
+from patchpilot.models import (
+    DEFAULT_EXCLUDE_DIRS,
+    ImpactReport,
+    MigrationRule,
+    PatchResult,
+    TestResult,
+)
 from patchpilot.protocols import PatchFileFn
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_SANDBOX_IMAGE = "patchpilot-sandbox:latest"
 
-# Matches `path/to/file.py:123:` or `FAILED path/to/file.py::test_name` or `File "path.py", line 12`.
+# Matches Python (`file.py:123:`, `FAILED file.py::test`) and JS/TS (`FAIL file.test.ts`, `(file.ts:12:5)`).
 _TRACE_PATTERNS = [
-    re.compile(r'File "([^"]+\.py)", line \d+'),
-    re.compile(r"(?:FAILED|ERROR)\s+([^\s:]+\.py)(?:::|\s|$)"),
-    re.compile(r"(?:^|\s)([^\s:<>\"'|]+\.py):\d+:"),
+    re.compile(r'File "([^"]+\.(?:py|js|jsx|ts|tsx))", line \d+'),
+    re.compile(r"(?:FAILED|ERROR|FAIL)\s+([^\s:]+\.(?:py|js|jsx|ts|tsx))(?:::|\s|$)"),
+    re.compile(r"(?:^|[\s(])([^\s:<>\"'|()]+\.(?:py|js|jsx|ts|tsx)):\d+(?::\d+)?"),
 ]
+
+
+def _has_python_tests(root: Path) -> bool:
+    """Return True if `root` contains Python test files outside excluded dirs."""
+    exclude_set = set(DEFAULT_EXCLUDE_DIRS)
+    for path in root.rglob("*.py"):
+        rel = path.relative_to(root)
+        if any(part in exclude_set for part in rel.parts[:-1]):
+            continue
+        name = path.name
+        if name.startswith("test_") or name.endswith("_test.py"):
+            return True
+        if any(part in {"tests", "test"} for part in rel.parts[:-1]):
+            return True
+    return False
+
+
+def detect_default_test_command(repo_path: str | Path) -> list[str] | None:
+    """Return auto-detected `['npm', 'test']` for JS/TS repos without Python tests."""
+    root = Path(repo_path).resolve()
+    if (root / "package.json").is_file() and not _has_python_tests(root):
+        return ["npm", "test"]
+    return None
 
 
 def _build_command(
@@ -38,13 +69,22 @@ def _build_command(
     """Build the argv list for local or Docker test execution."""
     if test_command and test_command.strip():
         parts = shlex.split(test_command.strip())
-    elif sandbox_mode == "docker":
-        parts = ["python", "-m", "pytest"]
     else:
-        parts = [sys.executable, "-m", "pytest"]
+        detected = detect_default_test_command(root)
+        if detected is not None:
+            parts = detected
+        elif sandbox_mode == "docker":
+            parts = ["python", "-m", "pytest"]
+        else:
+            parts = [sys.executable, "-m", "pytest"]
 
-    if sandbox_mode == "local" and parts and parts[0] == "pytest":
-        parts = [sys.executable, "-m", "pytest", *parts[1:]]
+    if sandbox_mode == "local" and parts:
+        if parts[0] == "pytest":
+            parts = [sys.executable, "-m", "pytest", *parts[1:]]
+        elif parts[0] == "npm" and os.name == "nt":
+            resolved_npm = shutil.which("npm.cmd") or shutil.which("npm")
+            if resolved_npm:
+                parts = [resolved_npm, *parts[1:]]
 
     if sandbox_mode == "docker":
         mount_path = root.resolve().as_posix()

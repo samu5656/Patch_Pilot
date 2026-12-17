@@ -10,7 +10,13 @@ import pytest
 
 from patchpilot.code_graph import analyze_impact
 from patchpilot.models import ImpactReport, MigrationRule, PatchResult, ProjectConfig
-from patchpilot.test_runner import _build_command, extract_failing_files, run_and_heal, run_tests
+from patchpilot.test_runner import (
+    _build_command,
+    detect_default_test_command,
+    extract_failing_files,
+    run_and_heal,
+    run_tests,
+)
 
 
 SAMPLE_REPO = Path(__file__).resolve().parent.parent / "sample_repo"
@@ -206,3 +212,26 @@ def test_run_and_heal_stops_immediately_when_no_tests_collected(tmp_path: Path) 
     assert result.exit_code == 5
     assert patches == []
     assert called is False
+
+
+def test_detects_npm_test_for_js_repo_and_extracts_ts_tracebacks(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
+    (tmp_path / "checkout.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    (tmp_path / "checkout.test.ts").write_text("test('x', () => {});\n", encoding="utf-8")
+
+    assert detect_default_test_command(tmp_path) == ["npm", "test"]
+    docker_npm = _build_command(None, sandbox_mode="docker", root=tmp_path)
+    assert docker_npm[-2:] == ["npm", "test"]
+
+    # When Python tests are also present, pytest remains the default.
+    (tmp_path / "test_api.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    assert detect_default_test_command(tmp_path) is None
+
+    ts_output = (
+        "FAIL checkout.test.ts\n"
+        "  at completeCheckout (checkout.ts:12:5)\n"
+    )
+    assert extract_failing_files(ts_output, str(tmp_path)) == [
+        "checkout.test.ts",
+        "checkout.ts",
+    ]

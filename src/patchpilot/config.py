@@ -80,7 +80,11 @@ def load_config(repo_path: str | Path = ".") -> ProjectConfig:
 
     toml_path = root / ".patchpilot.toml"
     if not toml_path.is_file():
-        return _apply_env_model_override(ProjectConfig(), has_explicit_model=False)
+        cfg = ProjectConfig()
+        env_provider = os.getenv("PATCHPILOT_PROVIDER", "").strip().lower()
+        if env_provider in {"gemini", "openai", "local"}:
+            cfg = cfg.model_copy(update={"llm_provider": env_provider})
+        return _apply_env_model_override(cfg, has_explicit_model=False)
 
     try:
         with toml_path.open("rb") as fh:
@@ -90,6 +94,10 @@ def load_config(repo_path: str | Path = ".") -> ProjectConfig:
 
     section = raw.get("patchpilot", raw)
     cfg = ProjectConfig.model_validate(section)
+    if not (isinstance(section, dict) and "llm_provider" in section):
+        env_provider = os.getenv("PATCHPILOT_PROVIDER", "").strip().lower()
+        if env_provider in {"gemini", "openai", "local"}:
+            cfg = cfg.model_copy(update={"llm_provider": env_provider})
     has_explicit = isinstance(section, dict) and "model_name" in section
     return _apply_env_model_override(cfg, has_explicit_model=has_explicit)
 

@@ -6,6 +6,7 @@ dependency analysis, editing, and test execution remain in their backend stages.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -186,9 +187,69 @@ def _apply_and_verify(run: dict[str, Any]) -> None:
         if result.stdout:
             with st.expander("Test output"):
                 st.code(result.stdout, language="text")
+
+        all_patches = [*patches, *healed]
+        rel_files = sorted(
+            {
+                (
+                    Path(p.file_path).resolve().relative_to(root).as_posix()
+                    if Path(p.file_path).is_absolute()
+                    else Path(p.file_path).as_posix()
+                )
+                for p in all_patches
+            }
+        )
+        st.session_state["patchpilot_verified"] = {
+            "repo_path": str(root),
+            "rules": run["rules"],
+            "impact": run["impact"],
+            "patches": all_patches,
+            "changed_files": rel_files,
+            "test_result": result,
+        }
     except Exception:
         restore_files(snapshots)
         raise
+
+
+def _publish_pr(
+    verified: dict[str, Any],
+    pr_title: str,
+    base_branch: str,
+) -> str:
+    """Create a migration branch, commit verified edits, and open a GitHub PR."""
+    from patchpilot.config import load_env_files
+    from patchpilot.git_pr import (
+        build_pr_body,
+        commit_changes,
+        create_migration_branch,
+        open_pull_request,
+    )
+
+    root = Path(verified["repo_path"])
+    load_env_files(root)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    branch_name = f"patchpilot/migrate-{timestamp}"
+
+    create_migration_branch(str(root), branch_name)
+    commit_changes(
+        str(root),
+        message="chore: migrate deprecated API calls via PatchPilot",
+        files=verified["changed_files"],
+    )
+    pr_body = build_pr_body(
+        verified["rules"],
+        verified["impact"],
+        verified["patches"],
+        verified["test_result"],
+    )
+    return open_pull_request(
+        str(root),
+        branch_name=branch_name,
+        title=pr_title.strip() or "PatchPilot: Verified API Migration",
+        body=pr_body,
+        base_branch=base_branch.strip() or None,
+    )
 
 
 def main() -> None:
@@ -214,6 +275,8 @@ def main() -> None:
 
     if submitted:
         st.session_state.pop("patchpilot_run", None)
+        st.session_state.pop("patchpilot_verified", None)
+        st.session_state.pop("patchpilot_pr_url", None)
         try:
             _run_pipeline(repo_path, changelog)
         except Exception as exc:
@@ -241,6 +304,30 @@ def main() -> None:
                     st.error(f"Migration could not be completed: {exc}")
         else:
             st.info("No direct or downstream Python files were identified for patching.")
+
+    verified = st.session_state.get("patchpilot_verified")
+    if verified:
+        st.divider()
+        st.subheader("Open GitHub Pull Request")
+        pr_title = st.text_input(
+            "Pull Request title",
+            value="PatchPilot: Verified API Migration",
+        )
+        base_branch = st.text_input(
+            "Base branch (leave blank to auto-detect)",
+            value="main",
+        )
+        if st.button("Create Branch & Open GitHub PR", type="primary"):
+            try:
+                pr_url = _publish_pr(verified, pr_title=pr_title, base_branch=base_branch)
+                st.session_state["patchpilot_pr_url"] = pr_url
+            except Exception as exc:
+                st.error(f"Could not open Pull Request: {exc}")
+
+        pr_url = st.session_state.get("patchpilot_pr_url")
+        if pr_url:
+            st.success(f"Pull Request created: {pr_url}")
+            st.markdown(f"[View Pull Request on GitHub]({pr_url})")
 
 
 if __name__ == "__main__":

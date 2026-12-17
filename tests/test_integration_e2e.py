@@ -12,8 +12,9 @@ from typer.testing import CliRunner
 from patchpilot.cli import app
 from patchpilot.code_editor import _LLMPatchPayload
 from patchpilot.code_graph import analyze_impact
-from patchpilot.models import MigrationRule, ProjectConfig, RuleSet
-from patchpilot.ui.app import _graphviz_source
+from patchpilot.models import MigrationRule, PatchResult, ProjectConfig, RuleSet
+from patchpilot.models import TestResult as RunnerTestResult
+from patchpilot.ui.app import _graphviz_source, _publish_pr
 
 
 runner = CliRunner()
@@ -257,3 +258,52 @@ def test_e2e_ui_graphviz_renders_real_impact_report() -> None:
     assert "#fef3c7" in dot  # Direct target amber fill
     assert "#dbeafe" in dot  # Downstream blue fill
     assert "#e5e7eb" in dot  # Untouched gray fill
+
+
+def test_e2e_ui_publish_pr_creates_branch_and_opens_pr(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = _setup_temp_repo(tmp_path)
+    (repo / "payment.py").write_text("# updated v2\n", encoding="utf-8")
+
+    captured: dict[str, str] = {}
+
+    def fake_open_pr(repo_path, branch_name, title, body, base_branch=None):
+        captured["branch"] = branch_name
+        captured["title"] = title
+        captured["base"] = base_branch or ""
+        captured["body"] = body
+        return "https://github.com/org/repo/pull/42"
+
+    monkeypatch.setattr("patchpilot.git_pr.open_pull_request", fake_open_pr)
+
+    verified = {
+        "repo_path": str(repo),
+        "rules": [
+            MigrationRule(
+                rule_id="RULE-001",
+                old_symbol="charge_card",
+                new_symbol="create_payment",
+                transformation_logic="Use create_payment.",
+                source_quote="charge_card removed",
+            )
+        ],
+        "impact": analyze_impact(str(SAMPLE_REPO), target_symbols=["charge_card"]),
+        "patches": [
+            PatchResult(
+                file_path="payment.py",
+                original_code="old",
+                updated_code="# updated v2\n",
+                rule_ids_cited=["RULE-001"],
+                explanation="Migrated payment.",
+            )
+        ],
+        "changed_files": ["payment.py"],
+        "test_result": RunnerTestResult(passed=True, exit_code=0),
+    }
+
+    pr_url = _publish_pr(verified, pr_title="UI Migration PR", base_branch="main")
+    assert pr_url == "https://github.com/org/repo/pull/42"
+    assert captured["title"] == "UI Migration PR"
+    assert captured["base"] == "main"
+    assert "RULE-001" in captured["body"]
