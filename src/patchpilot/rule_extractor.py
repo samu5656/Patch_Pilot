@@ -16,7 +16,7 @@ from patchpilot.models import MigrationRule, ProjectConfig, RuleSet
 
 logger = logging.getLogger(__name__)
 
-_MAX_CHANGELOG_CHARS = 60_000
+_DEFAULT_CHUNK_CHARS = 18_000
 _NOISE_TAGS = ("script", "style", "nav", "footer", "header", "aside", "noscript")
 
 _EXTRACTION_SYSTEM_PROMPT = """\
@@ -102,40 +102,103 @@ def save_rules_artifact(rules: list[MigrationRule], repo_path: str | Path) -> Pa
     return out_file
 
 
+def split_changelog_chunks(
+    text: str, max_chunk_chars: int = _DEFAULT_CHUNK_CHARS
+) -> list[str]:
+    """Split long changelogs along `##`/`###` Markdown headings into bounded chunks."""
+    if len(text) <= max_chunk_chars:
+        return [text]
+
+    raw_sections = [
+        part.strip()
+        for part in re.split(r"(?m)(?=^#{2,3}\s)", text)
+        if part.strip()
+    ]
+    if not raw_sections:
+        raw_sections = [text]
+
+    # Break apart any single huge section that exceeds max_chunk_chars.
+    bounded_parts: list[str] = []
+    for section in raw_sections:
+        if len(section) <= max_chunk_chars:
+            bounded_parts.append(section)
+            continue
+        paragraphs = [p.strip() for p in section.split("\n\n") if p.strip()]
+        for para in paragraphs:
+            if len(para) <= max_chunk_chars:
+                bounded_parts.append(para)
+            else:
+                for start in range(0, len(para), max_chunk_chars):
+                    bounded_parts.append(para[start : start + max_chunk_chars])
+
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for part in bounded_parts:
+        separator_len = 2 if current else 0
+        if current and current_len + separator_len + len(part) > max_chunk_chars:
+            chunks.append("\n\n".join(current))
+            current = [part]
+            current_len = len(part)
+        else:
+            current.append(part)
+            current_len += separator_len + len(part)
+
+    if current:
+        chunks.append("\n\n".join(current))
+    return chunks
+
+
+def _deduplicate_rules(rules: list[MigrationRule]) -> list[MigrationRule]:
+    """Deduplicate rules by `(old_symbol, new_symbol)` and assign sequential IDs."""
+    deduped: list[MigrationRule] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for rule in rules:
+        key = (rule.old_symbol.strip(), rule.new_symbol.strip())
+        if key in seen_pairs:
+            continue
+        seen_pairs.add(key)
+        deduped.append(
+            rule.model_copy(update={"rule_id": f"RULE-{len(deduped) + 1:03d}"})
+        )
+    return deduped
+
+
 def extract_rules(
     changelog_source: str,
     config: ProjectConfig | None = None,
     repo_path: str | Path | None = None,
+    max_chunk_chars: int = _DEFAULT_CHUNK_CHARS,
 ) -> list[MigrationRule]:
     """Extract structured `MigrationRule` objects from a changelog URL, file, or text."""
     text = load_changelog_text(changelog_source)
     if not text.strip():
         raise ValueError("Cleaned changelog text is empty.")
 
-    if len(text) > _MAX_CHANGELOG_CHARS:
-        warning_message = (
-            f"Changelog has {len(text):,} characters; PatchPilot sends only the first "
-            f"{_MAX_CHANGELOG_CHARS:,} characters to the model. Later release notes "
-            "may be missed. Split the changelog into smaller sections and scan each one."
+    chunks = split_changelog_chunks(text, max_chunk_chars=max_chunk_chars)
+    if len(chunks) > 1:
+        logger.info(
+            "[Stage 1: Extractor] Splitting %d-char changelog into %d chunks.",
+            len(text),
+            len(chunks),
         )
-        warnings.warn(warning_message, ChangelogTruncatedWarning, stacklevel=2)
-        logger.warning(
-            "[Stage 1: Extractor] %s",
-            warning_message,
+
+    all_rules: list[MigrationRule] = []
+    for index, chunk in enumerate(chunks, start=1):
+        chunk_note = f" (Section {index}/{len(chunks)})" if len(chunks) > 1 else ""
+        user_prompt = (
+            f"Extract all breaking API migration rules from the following changelog{chunk_note}:\n\n"
+            f"---\n{chunk}\n---"
         )
-        text = text[:_MAX_CHANGELOG_CHARS]
+        rule_set = generate_structured(
+            system_prompt=_EXTRACTION_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            response_model=RuleSet,
+            config=config,
+        )
+        all_rules.extend(rule_set.rules)
 
-    user_prompt = (
-        "Extract all breaking API migration rules from the following changelog:\n\n"
-        f"---\n{text}\n---"
-    )
-    rule_set = generate_structured(
-        system_prompt=_EXTRACTION_SYSTEM_PROMPT,
-        user_prompt=user_prompt,
-        response_model=RuleSet,
-        config=config,
-    )
-
+    merged_rules = _deduplicate_rules(all_rules) if len(chunks) > 1 else all_rules
     save_root = Path(repo_path) if repo_path is not None else Path.cwd()
-    save_rules_artifact(rule_set.rules, save_root)
-    return rule_set.rules
+    save_rules_artifact(merged_rules, save_root)
+    return merged_rules

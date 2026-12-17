@@ -382,6 +382,9 @@ def graph(
 def scan(
     changelog: str = typer.Option(..., "--changelog", help="Changelog path, URL, or raw text."),
     repo: Path = typer.Option(Path("."), "--repo", help="Target repository directory."),
+    provider: str | None = typer.Option(
+        None, "--provider", help="Override LLM provider (gemini, openai, or local)."
+    ),
     model: str | None = typer.Option(None, "--model", help="Override model name."),
     json_output: bool = typer.Option(False, "--json", help="Print output as JSON."),
 ) -> None:
@@ -392,6 +395,8 @@ def scan(
         raise typer.Exit(code=1)
 
     cfg = _load_project_config(root)
+    if provider and provider.strip():
+        cfg = cfg.model_copy(update={"llm_provider": provider.strip().lower()})
     if model and model.strip():
         cfg = cfg.model_copy(update={"model_name": model.strip()})
     try:
@@ -422,6 +427,7 @@ def execute_migration(
     changelog: str,
     dry_run: bool = False,
     yes: bool = False,
+    provider: str | None = None,
     model: str | None = None,
     test_cmd: str | None = None,
     no_test: bool = False,
@@ -442,6 +448,8 @@ def execute_migration(
         return 1
 
     cfg = _load_project_config(root)
+    if provider and provider.strip():
+        cfg = cfg.model_copy(update={"llm_provider": provider.strip().lower()})
     if model and model.strip():
         cfg = cfg.model_copy(update={"model_name": model.strip()})
     effective_test_cmd = test_cmd if test_cmd is not None else (cfg.test_command or None)
@@ -630,6 +638,9 @@ def migrate(
         False, "--dry-run", help="Preview diffs in terminal without modifying files."
     ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    provider: str | None = typer.Option(
+        None, "--provider", help="Override LLM provider (gemini, openai, or local)."
+    ),
     model: str | None = typer.Option(None, "--model", help="Override model name."),
     test_cmd: str | None = typer.Option(
         None, "--test-cmd", help="Override test command from .patchpilot.toml."
@@ -656,6 +667,7 @@ def migrate(
             changelog=changelog,
             dry_run=dry_run,
             yes=yes,
+            provider=provider,
             model=model,
             test_cmd=test_cmd,
             no_test=no_test,

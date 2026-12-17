@@ -1,33 +1,25 @@
-"""Deterministic AST + NetworkX dependency Knowledge Graph for PatchPilot.
+"""Deterministic multi-language AST + NetworkX dependency Knowledge Graph.
 
-This module uses Python's built-in `ast` parser and `networkx.DiGraph` (with zero
-LLM calls) to map file imports and locate direct and downstream call sites.
+Uses Python's built-in `ast` module for `.py` files and Tree-sitter for
+JavaScript/TypeScript (`.js`, `.jsx`, `.ts`, `.tsx`) via `LanguageAnalyzer`
+plugins—with zero LLM calls.
 """
 
 from __future__ import annotations
 
 import ast
 import logging
-from dataclasses import dataclass, field
+import posixpath
 from pathlib import Path
 
 import networkx as nx
 
 from patchpilot.models import DEFAULT_EXCLUDE_DIRS, ImpactReport
+from patchpilot.protocols import LanguageAnalyzer, ParsedFileFacts
 
 logger = logging.getLogger(__name__)
 
-
-@dataclass
-class _FileAnalysis:
-    """Parsed AST facts for a single Python file."""
-
-    rel_path: str
-    imported_modules: set[str] = field(default_factory=set)
-    # Maps local alias -> original imported symbol name (e.g. "cc" -> "charge_card").
-    symbol_aliases: dict[str, str] = field(default_factory=dict)
-    # Maps 1-based line number -> set of called symbol names on that line.
-    calls_by_line: dict[int, set[str]] = field(default_factory=dict)
+_HTTP_METHOD_PREFIXES = ("GET ", "POST ", "PUT ", "DELETE ", "PATCH ", "HEAD ", "OPTIONS ")
 
 
 def _is_excluded(rel_path: Path, exclude_set: set[str]) -> bool:
@@ -36,50 +28,67 @@ def _is_excluded(rel_path: Path, exclude_set: set[str]) -> bool:
 
 
 def is_test_file(rel_path: str) -> bool:
-    """Return True if a relative path represents a Python test file."""
+    """Return True if a relative path represents a Python or JS/TS test file."""
     path = Path(rel_path)
     name = path.name
     if name.startswith("test_") or name.endswith("_test.py"):
         return True
-    return any(part in {"tests", "test"} for part in path.parts[:-1])
+    if any(
+        name.endswith(suffix)
+        for suffix in (
+            ".test.js",
+            ".spec.js",
+            ".test.jsx",
+            ".spec.jsx",
+            ".test.ts",
+            ".spec.ts",
+            ".test.tsx",
+            ".spec.tsx",
+        )
+    ):
+        return True
+    return any(part in {"tests", "test", "__tests__"} for part in path.parts[:-1])
 
 
 def _module_candidates(rel_path: Path) -> list[str]:
-    """Generate possible Python import module names for a relative file path."""
-    parts = list(rel_path.with_suffix("").parts)
-    if not parts:
-        return []
-    if parts[-1] == "__init__":
-        parts = parts[:-1]
-    if not parts:
-        return []
+    """Generate possible import target keys for a Python or JS/TS file."""
+    rel_posix = rel_path.as_posix()
+    without_suffix = rel_path.with_suffix("")
+    candidates = [rel_posix, without_suffix.as_posix()]
 
-    candidates = [".".join(parts)]
-    # Also support `src/`-layout packages imported without the leading `src.` prefix.
-    if parts[0] == "src" and len(parts) > 1:
-        candidates.append(".".join(parts[1:]))
-    return candidates
+    parts = list(without_suffix.parts)
+    if parts:
+        py_parts = parts[:-1] if parts[-1] == "__init__" else parts
+        if py_parts:
+            candidates.append(".".join(py_parts))
+            if py_parts[0] == "src" and len(py_parts) > 1:
+                candidates.append(".".join(py_parts[1:]))
+
+        # Support JS/TS barrel imports (`./utils` -> `utils/index.ts`).
+        if parts[-1] == "index" and len(parts) > 1:
+            candidates.append("/".join(parts[:-1]))
+
+    return list(dict.fromkeys(candidates))
 
 
-def _build_module_index(py_files: list[Path]) -> dict[str, str]:
-    """Map dotted module names to normalized relative file paths."""
+def _build_module_index(source_files: list[Path]) -> dict[str, str]:
+    """Map module/path lookup keys to normalized relative file paths."""
     index: dict[str, str] = {}
-    for rel_path in py_files:
+    for rel_path in source_files:
         rel_posix = rel_path.as_posix()
-        for mod_name in _module_candidates(rel_path):
-            index.setdefault(mod_name, rel_posix)
+        for key in _module_candidates(rel_path):
+            index.setdefault(key, rel_posix)
     return index
 
 
-def _resolve_relative_module(
+def _resolve_relative_python_module(
     current_rel_path: Path, module: str | None, level: int
 ) -> str | None:
-    """Resolve a relative import (level > 0) into an absolute dotted module name."""
+    """Resolve a Python relative import (`level > 0`) into a dotted module name."""
     package_parts = list(current_rel_path.parent.parts)
     if package_parts and package_parts[0] == "src":
         package_parts = package_parts[1:]
 
-    # `level == 1` means current package; `level == 2` goes up one parent, etc.
     steps_up = level - 1
     if steps_up > len(package_parts):
         return module
@@ -89,71 +98,252 @@ def _resolve_relative_module(
     return ".".join(base_parts) if base_parts else None
 
 
-def _extract_attr_chain(node: ast.AST) -> list[str]:
-    """Extract dotted attribute names from an expression, e.g. `sdk.charge_card`."""
+def _resolve_relative_js_import(current_rel_path: Path, specifier: str) -> str:
+    """Resolve a JS/TS relative import (`./foo`, `../bar`) to a repo-relative key."""
+    if not specifier.startswith("."):
+        return specifier
+    base_dir = current_rel_path.parent.as_posix()
+    joined = specifier if base_dir in {"", "."} else f"{base_dir}/{specifier}"
+    return posixpath.normpath(joined)
+
+
+def _extract_python_attr_chain(node: ast.AST) -> list[str]:
+    """Extract dotted attribute names from a Python AST expression."""
     if isinstance(node, ast.Name):
         return [node.id]
     if isinstance(node, ast.Attribute):
-        prefix = _extract_attr_chain(node.value)
+        prefix = _extract_python_attr_chain(node.value)
         return [*prefix, node.attr] if prefix else [node.attr]
     return []
 
 
-class _ModuleVisitor(ast.NodeVisitor):
-    """Collects imports, symbol aliases, and call sites from a Python AST."""
+class _PythonModuleVisitor(ast.NodeVisitor):
+    """Collects Python imports, symbol aliases, call sites, and HTTP route strings."""
 
     def __init__(self, rel_path: Path) -> None:
         self.rel_path = rel_path
-        self.analysis = _FileAnalysis(rel_path=rel_path.as_posix())
+        self.symbol_aliases: dict[str, str] = {}
+        self.facts = ParsedFileFacts(rel_path=rel_path.as_posix())
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            self.analysis.imported_modules.add(alias.name)
+            self.facts.imported_targets.add(alias.name)
             local_name = alias.asname or alias.name.split(".")[0]
-            self.analysis.symbol_aliases[local_name] = alias.name
+            self.symbol_aliases[local_name] = alias.name
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         resolved_mod = (
-            _resolve_relative_module(self.rel_path, node.module, node.level)
+            _resolve_relative_python_module(self.rel_path, node.module, node.level)
             if node.level > 0
             else node.module
         )
         if resolved_mod:
-            self.analysis.imported_modules.add(resolved_mod)
+            self.facts.imported_targets.add(resolved_mod)
         for alias in node.names:
             if alias.name == "*":
                 continue
             if resolved_mod:
-                # Handle `from pkg import submodule` where `pkg.submodule` is a file.
-                self.analysis.imported_modules.add(f"{resolved_mod}.{alias.name}")
+                self.facts.imported_targets.add(f"{resolved_mod}.{alias.name}")
             local_name = alias.asname or alias.name
-            self.analysis.symbol_aliases[local_name] = alias.name
+            self.symbol_aliases[local_name] = alias.name
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
-        line_calls = self.analysis.calls_by_line.setdefault(node.lineno, set())
+        line_calls = self.facts.calls_by_line.setdefault(node.lineno, set())
         if isinstance(node.func, ast.Name):
             raw_name = node.func.id
             line_calls.add(raw_name)
-            aliased = self.analysis.symbol_aliases.get(raw_name)
+            aliased = self.symbol_aliases.get(raw_name)
             if aliased:
                 line_calls.add(aliased)
         elif isinstance(node.func, ast.Attribute):
             line_calls.add(node.func.attr)
-            chain = _extract_attr_chain(node.func)
+            chain = _extract_python_attr_chain(node.func)
             if chain:
                 line_calls.add(".".join(chain))
-                root_alias = self.analysis.symbol_aliases.get(chain[0])
+                root_alias = self.symbol_aliases.get(chain[0])
                 if root_alias:
                     line_calls.add(".".join([root_alias, *chain[1:]]))
         self.generic_visit(node)
 
+    def visit_Constant(self, node: ast.Constant) -> None:
+        # Also detect HTTP endpoint strings such as "/v1/charges" inside Python code.
+        if isinstance(node.value, str) and node.value.startswith("/"):
+            line_calls = self.facts.calls_by_line.setdefault(node.lineno, set())
+            line_calls.add(node.value.strip())
 
-def _discover_python_files(root: Path, exclude_set: set[str]) -> list[Path]:
-    """Return sorted relative Paths for all non-excluded `.py` files in `root`."""
+
+class PythonAnalyzer:
+    """`LanguageAnalyzer` for `.py` files powered by Python's built-in `ast`."""
+
+    extensions: tuple[str, ...] = (".py",)
+
+    def is_test_file(self, rel_path: str) -> bool:
+        return is_test_file(rel_path)
+
+    def parse_file(self, full_path: Path, rel_path: Path) -> ParsedFileFacts | None:
+        try:
+            source = full_path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=rel_path.as_posix())
+        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+            logger.warning("Skipping %s during Python AST scan: %s", rel_path, exc)
+            return None
+        visitor = _PythonModuleVisitor(rel_path)
+        visitor.visit(tree)
+        return visitor.facts
+
+
+class JsTsAnalyzer:
+    """`LanguageAnalyzer` for `.js`, `.jsx`, `.ts`, and `.tsx` using Tree-sitter."""
+
+    extensions: tuple[str, ...] = (".js", ".jsx", ".ts", ".tsx")
+
+    def __init__(self) -> None:
+        self._parsers: dict[str, object] = {}
+
+    def _get_parser(self, suffix: str):
+        if suffix in self._parsers:
+            return self._parsers[suffix]
+
+        import tree_sitter
+        import tree_sitter_javascript as tsjs
+        import tree_sitter_typescript as tsts
+
+        if suffix in {".js", ".jsx"}:
+            lang = tree_sitter.Language(tsjs.language())
+        elif suffix == ".tsx":
+            lang = tree_sitter.Language(tsts.language_tsx())
+        else:
+            lang = tree_sitter.Language(tsts.language_typescript())
+
+        parser = tree_sitter.Parser(lang)
+        self._parsers[suffix] = parser
+        return parser
+
+    def is_test_file(self, rel_path: str) -> bool:
+        return is_test_file(rel_path)
+
+    @staticmethod
+    def _node_text(node, source_bytes: bytes) -> str:
+        return source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _strip_quotes(raw: str) -> str:
+        cleaned = raw.strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"', "`"}:
+            return cleaned[1:-1]
+        return cleaned
+
+    def _collect_js_imports(
+        self, node, source_bytes: bytes, rel_path: Path, facts: ParsedFileFacts, aliases: dict[str, str]
+    ) -> None:
+        source_node = node.child_by_field_name("source")
+        if source_node is not None:
+            specifier = self._strip_quotes(self._node_text(source_node, source_bytes))
+            facts.imported_targets.add(_resolve_relative_js_import(rel_path, specifier))
+
+        # Capture named import aliases like `import { chargeCard as cc } from "./sdk"`.
+        stack = list(node.children)
+        while stack:
+            curr = stack.pop()
+            if curr.type == "import_specifier":
+                name_node = curr.child_by_field_name("name")
+                alias_node = curr.child_by_field_name("alias")
+                if name_node is not None and alias_node is not None:
+                    aliases[self._node_text(alias_node, source_bytes)] = self._node_text(
+                        name_node, source_bytes
+                    )
+            else:
+                stack.extend(curr.children)
+
+    def _extract_member_parts(self, node, source_bytes: bytes) -> list[str]:
+        if node.type == "identifier":
+            return [self._node_text(node, source_bytes)]
+        if node.type == "member_expression":
+            obj = node.child_by_field_name("object")
+            prop = node.child_by_field_name("property")
+            if obj is not None and prop is not None:
+                prefix = self._extract_member_parts(obj, source_bytes)
+                return [*prefix, self._node_text(prop, source_bytes)]
+        return []
+
+    def parse_file(self, full_path: Path, rel_path: Path) -> ParsedFileFacts | None:
+        try:
+            source_bytes = full_path.read_bytes()
+            parser = self._get_parser(rel_path.suffix.lower())
+            tree = parser.parse(source_bytes)
+        except (OSError, ImportError, RuntimeError) as exc:
+            logger.warning("Skipping %s during JS/TS Tree-sitter scan: %s", rel_path, exc)
+            return None
+
+        facts = ParsedFileFacts(rel_path=rel_path.as_posix())
+        aliases: dict[str, str] = {}
+
+        stack = [tree.root_node]
+        while stack:
+            node = stack.pop()
+            if node.type == "import_statement":
+                self._collect_js_imports(node, source_bytes, rel_path, facts, aliases)
+            elif node.type == "call_expression":
+                lineno = node.start_point[0] + 1
+                fn_node = node.child_by_field_name("function")
+                if fn_node is not None:
+                    if fn_node.type == "identifier":
+                        fn_name = self._node_text(fn_node, source_bytes)
+                        line_calls = facts.calls_by_line.setdefault(lineno, set())
+                        line_calls.add(fn_name)
+                        if fn_name in aliases:
+                            line_calls.add(aliases[fn_name])
+
+                        # Handle CommonJS `require("./payment")` and dynamic `import("./payment")`.
+                        if fn_name in {"require", "import"}:
+                            args_node = node.child_by_field_name("arguments")
+                            if args_node is not None:
+                                for arg in args_node.named_children:
+                                    if arg.type == "string":
+                                        spec = self._strip_quotes(
+                                            self._node_text(arg, source_bytes)
+                                        )
+                                        facts.imported_targets.add(
+                                            _resolve_relative_js_import(rel_path, spec)
+                                        )
+                    elif fn_node.type == "member_expression":
+                        parts = self._extract_member_parts(fn_node, source_bytes)
+                        if parts:
+                            line_calls = facts.calls_by_line.setdefault(lineno, set())
+                            line_calls.add(parts[-1])
+                            line_calls.add(".".join(parts))
+                            if parts[0] in aliases:
+                                line_calls.add(".".join([aliases[parts[0]], *parts[1:]]))
+            elif node.type == "string":
+                literal = self._strip_quotes(self._node_text(node, source_bytes))
+                if literal.startswith("/"):
+                    lineno = node.start_point[0] + 1
+                    facts.calls_by_line.setdefault(lineno, set()).add(literal)
+
+            stack.extend(reversed(node.children))
+
+        return facts
+
+
+def default_analyzers() -> list[LanguageAnalyzer]:
+    """Return built-in language analyzers for Python and JS/TS."""
+    return [PythonAnalyzer(), JsTsAnalyzer()]
+
+
+def _discover_source_files(
+    root: Path,
+    exclude_set: set[str],
+    analyzer_map: dict[str, LanguageAnalyzer],
+) -> list[Path]:
+    """Return sorted relative Paths for all supported source files not in `exclude_set`."""
     discovered: list[Path] = []
-    for path in sorted(root.rglob("*.py")):
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in analyzer_map:
+            continue
         rel_path = path.relative_to(root)
         if not _is_excluded(rel_path, exclude_set):
             discovered.append(rel_path)
@@ -161,36 +351,32 @@ def _discover_python_files(root: Path, exclude_set: set[str]) -> list[Path]:
 
 
 def _parse_repo_files(
-    root: Path, py_files: list[Path]
-) -> dict[str, _FileAnalysis]:
-    """Parse each Python file safely, skipping unreadable or invalid-syntax files."""
-    analyses: dict[str, _FileAnalysis] = {}
-    for rel_path in py_files:
-        full_path = root / rel_path
-        try:
-            source = full_path.read_text(encoding="utf-8")
-            tree = ast.parse(source, filename=rel_path.as_posix())
-        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
-            logger.warning("Skipping %s during AST scan: %s", rel_path, exc)
-            continue
-        visitor = _ModuleVisitor(rel_path)
-        visitor.visit(tree)
-        analyses[rel_path.as_posix()] = visitor.analysis
+    root: Path,
+    source_files: list[Path],
+    analyzer_map: dict[str, LanguageAnalyzer],
+) -> dict[str, ParsedFileFacts]:
+    """Parse each supported file via its registered `LanguageAnalyzer`."""
+    analyses: dict[str, ParsedFileFacts] = {}
+    for rel_path in source_files:
+        analyzer = analyzer_map[rel_path.suffix.lower()]
+        facts = analyzer.parse_file(root / rel_path, rel_path)
+        if facts is not None:
+            analyses[facts.rel_path] = facts
     return analyses
 
 
 def _build_graph(
-    analyses: dict[str, _FileAnalysis],
+    analyses: dict[str, ParsedFileFacts],
     module_index: dict[str, str],
 ) -> nx.DiGraph:
-    """Build a directed `caller -> callee` graph over repository Python files."""
+    """Build a directed `caller -> callee` graph over repository files."""
     graph = nx.DiGraph()
     for rel_posix in analyses:
         graph.add_node(rel_posix)
 
-    for caller_path, analysis in analyses.items():
-        for mod_name in analysis.imported_modules:
-            callee_path = module_index.get(mod_name)
+    for caller_path, facts in analyses.items():
+        for target_key in facts.imported_targets:
+            callee_path = module_index.get(target_key)
             if callee_path and callee_path != caller_path and callee_path in analyses:
                 graph.add_edge(caller_path, callee_path)
     return graph
@@ -199,25 +385,48 @@ def _build_graph(
 def build_dependency_graph(
     repo_path: str,
     exclude_dirs: list[str] | None = None,
+    analyzers: list[LanguageAnalyzer] | None = None,
 ) -> nx.DiGraph:
     """Build and return the repository's `caller -> callee` Knowledge Graph."""
     root = Path(repo_path).resolve()
     exclude_set = set(DEFAULT_EXCLUDE_DIRS if exclude_dirs is None else exclude_dirs)
-    py_files = _discover_python_files(root, exclude_set)
-    module_index = _build_module_index(py_files)
-    analyses = _parse_repo_files(root, py_files)
+    active_analyzers = analyzers or default_analyzers()
+    analyzer_map = {
+        ext.lower(): analyzer
+        for analyzer in active_analyzers
+        for ext in analyzer.extensions
+    }
+    source_files = _discover_source_files(root, exclude_set, analyzer_map)
+    module_index = _build_module_index(source_files)
+    analyses = _parse_repo_files(root, source_files, analyzer_map)
     return _build_graph(analyses, module_index)
 
 
+def _expand_target_symbols(target_symbols: list[str]) -> set[str]:
+    """Normalize target symbols and strip HTTP method prefixes like `POST /v1/charges`."""
+    expanded: set[str] = set()
+    for raw in target_symbols:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        expanded.add(cleaned)
+        upper = cleaned.upper()
+        for prefix in _HTTP_METHOD_PREFIXES:
+            if upper.startswith(prefix):
+                route = cleaned[len(prefix) :].strip()
+                if route:
+                    expanded.add(route)
+    return expanded
+
+
 def _match_target_lines(
-    analysis: _FileAnalysis,
+    facts: ParsedFileFacts,
     normalized_targets: set[str],
 ) -> list[int]:
-    """Return sorted 1-based line numbers where `analysis` calls a target symbol."""
+    """Return sorted 1-based line numbers where `facts` calls or hits a target symbol."""
     matched_lines: list[int] = []
-    for lineno, calls in sorted(analysis.calls_by_line.items()):
-        # Match either exact symbol (`charge_card`, `sdk.charge_card`) or leaf name.
-        leaf_calls = {c.split(".")[-1] for c in calls}
+    for lineno, calls in sorted(facts.calls_by_line.items()):
+        leaf_calls = {c.split(".")[-1] if not c.startswith("/") else c for c in calls}
         if calls & normalized_targets or leaf_calls & normalized_targets:
             matched_lines.append(lineno)
     return matched_lines
@@ -227,41 +436,47 @@ def analyze_impact(
     repo_path: str,
     target_symbols: list[str],
     exclude_dirs: list[str] | None = None,
+    analyzers: list[LanguageAnalyzer] | None = None,
 ) -> ImpactReport:
-    """Analyze a repository AST to locate direct, downstream, and test blast radius.
+    """Analyze repository ASTs to locate direct, downstream, and test blast radius.
 
-    Args:
-        repo_path: Path to the target Python repository.
-        target_symbols: Deprecated symbol names (e.g. `["charge_card"]`).
-        exclude_dirs: Optional directory names to skip; defaults to `DEFAULT_EXCLUDE_DIRS`.
-
-    Returns:
-        An `ImpactReport` with direct targets, downstream dependents, related tests,
-        graph edges, and 1-based line numbers of call sites.
+    Supports Python (`.py`) and JavaScript/TypeScript (`.js`, `.jsx`, `.ts`, `.tsx`)
+    as well as HTTP route string literals (e.g. `POST /v1/charges` or `/v1/charges`).
     """
     root = Path(repo_path).resolve()
     if not root.exists():
         raise FileNotFoundError(f"Repository path does not exist: {repo_path}")
 
     exclude_set = set(DEFAULT_EXCLUDE_DIRS if exclude_dirs is None else exclude_dirs)
-    py_files = _discover_python_files(root, exclude_set)
-    module_index = _build_module_index(py_files)
-    analyses = _parse_repo_files(root, py_files)
+    active_analyzers = analyzers or default_analyzers()
+    analyzer_map = {
+        ext.lower(): analyzer
+        for analyzer in active_analyzers
+        for ext in analyzer.extensions
+    }
+
+    source_files = _discover_source_files(root, exclude_set, analyzer_map)
+    module_index = _build_module_index(source_files)
+    analyses = _parse_repo_files(root, source_files, analyzer_map)
     graph = _build_graph(analyses, module_index)
 
-    normalized_targets = {sym.strip() for sym in target_symbols if sym.strip()}
+    normalized_targets = _expand_target_symbols(target_symbols)
     symbol_locations: dict[str, list[int]] = {}
 
     if normalized_targets:
-        for rel_posix, analysis in analyses.items():
-            lines = _match_target_lines(analysis, normalized_targets)
+        for rel_posix, facts in analyses.items():
+            lines = _match_target_lines(facts, normalized_targets)
             if lines:
                 symbol_locations[rel_posix] = lines
 
-    direct_set = {path for path in symbol_locations if not is_test_file(path)}
-    direct_call_tests = {path for path in symbol_locations if is_test_file(path)}
+    def _check_test(rel_posix: str) -> bool:
+        ext = Path(rel_posix).suffix.lower()
+        analyzer = analyzer_map.get(ext)
+        return analyzer.is_test_file(rel_posix) if analyzer else is_test_file(rel_posix)
 
-    # Ancestors of a callee are all callers that transitively depend on it.
+    direct_set = {path for path in symbol_locations if not _check_test(path)}
+    direct_call_tests = {path for path in symbol_locations if _check_test(path)}
+
     dependent_nodes: set[str] = set()
     for target_file in direct_set:
         if target_file in graph:
@@ -270,10 +485,10 @@ def analyze_impact(
     downstream_set = {
         path
         for path in dependent_nodes
-        if path not in direct_set and not is_test_file(path)
+        if path not in direct_set and not _check_test(path)
     }
     test_set = direct_call_tests | {
-        path for path in dependent_nodes if is_test_file(path)
+        path for path in dependent_nodes if _check_test(path)
     }
 
     return ImpactReport(
