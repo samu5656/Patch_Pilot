@@ -43,6 +43,11 @@ from patchpilot.models import (
     TestResult,
 )
 from patchpilot.protocols import ImpactAnalyzerFn, PatchFileFn, RuleExtractorFn
+from patchpilot.repo_resolver import (
+    RepoResolutionError,
+    ResolvedRepo,
+    resolve_repo,
+)
 from patchpilot.test_runner import run_and_heal
 
 app = typer.Typer(
@@ -349,57 +354,88 @@ def init(
     console.print(table)
 
 
+def _resolve_changelog_input(changelog: str, root: Path, is_temporary: bool) -> str:
+    """Resolve a repo-relative changelog file inside a cloned temporary repo."""
+    stripped = changelog.strip()
+    if (
+        is_temporary
+        and stripped
+        and not stripped.startswith(("http://", "https://"))
+        and not Path(stripped).is_file()
+    ):
+        repo_candidate = root / stripped
+        if repo_candidate.is_file():
+            return str(repo_candidate)
+    return changelog
+
+
+def _print_repo_profile(resolved: ResolvedRepo) -> None:
+    """Print detected languages and test runner for remote or non-trivial repos."""
+    langs = ", ".join(resolved.profile.languages) or "unknown"
+    manifests = ", ".join(resolved.profile.manifests) or "none"
+    runner = resolved.profile.suggested_test_command or "pytest"
+    source_note = f" (cloned from {resolved.source})" if resolved.is_temporary else ""
+    console.print(
+        f"[dim]Repository{source_note}: languages={langs} | manifests={manifests} | test={runner}[/dim]"
+    )
+
+
 @app.command()
 def graph(
-    repo: Path = typer.Option(Path("."), "--repo", help="Target repository directory."),
+    repo: str = typer.Option(".", "--repo", help="Local repository directory or remote Git URL."),
     symbol: list[str] | None = typer.Option(
         None, "--symbol", help="Symbol(s) to trace blast radius for (repeatable)."
     ),
     json_output: bool = typer.Option(False, "--json", help="Print output as JSON."),
 ) -> None:
     """Inspect the AST dependency Knowledge Graph in the terminal."""
-    root = repo.resolve()
-    if not root.exists():
-        console.print(f"[red]Repository path not found:[/red] {root}")
-        raise typer.Exit(code=1)
+    try:
+        with resolve_repo(repo, shallow=True) as resolved:
+            root = resolved.path
+            cfg = _load_project_config(root)
 
-    cfg = _load_project_config(root)
+            if symbol:
+                impact = analyze_impact(
+                    str(root), target_symbols=symbol, exclude_dirs=cfg.exclude_dirs
+                )
+                if json_output:
+                    typer.echo(impact.model_dump_json(indent=2))
+                    return
+                _render_impact_summary(impact)
+                _render_impact_warnings(impact)
+                return
 
-    if symbol:
-        impact = analyze_impact(str(root), target_symbols=symbol, exclude_dirs=cfg.exclude_dirs)
-        if json_output:
-            typer.echo(impact.model_dump_json(indent=2))
-            return
-        _render_impact_summary(impact)
-        _render_impact_warnings(impact)
-        return
+            dep_graph = build_dependency_graph(str(root), exclude_dirs=cfg.exclude_dirs)
+            edges = sorted((str(u), str(v)) for u, v in dep_graph.edges())
+            if json_output:
+                typer.echo(
+                    json.dumps(
+                        {"nodes": sorted(str(n) for n in dep_graph.nodes()), "edges": edges},
+                        indent=2,
+                    )
+                )
+                return
 
-    dep_graph = build_dependency_graph(str(root), exclude_dirs=cfg.exclude_dirs)
-    edges = sorted((str(u), str(v)) for u, v in dep_graph.edges())
-    if json_output:
-        typer.echo(
-            json.dumps(
-                {"nodes": sorted(str(n) for n in dep_graph.nodes()), "edges": edges},
-                indent=2,
+            tree = Tree(
+                f"[bold]Repository Dependency Graph ({len(dep_graph.nodes())} files)[/bold]"
             )
-        )
-        return
-
-    tree = Tree(f"[bold]Repository Dependency Graph ({len(dep_graph.nodes())} files)[/bold]")
-    if edges:
-        for caller, callee in edges:
-            tree.add(f"[cyan]{caller}[/cyan] -> [yellow]{callee}[/yellow]")
-    else:
-        tree.add("[dim]No local import edges found.[/dim]")
-    console.print(tree)
-    impact = analyze_impact(str(root), target_symbols=[], exclude_dirs=cfg.exclude_dirs)
-    _render_impact_warnings(impact)
+            if edges:
+                for caller, callee in edges:
+                    tree.add(f"[cyan]{caller}[/cyan] -> [yellow]{callee}[/yellow]")
+            else:
+                tree.add("[dim]No local import edges found.[/dim]")
+            console.print(tree)
+            impact = analyze_impact(str(root), target_symbols=[], exclude_dirs=cfg.exclude_dirs)
+            _render_impact_warnings(impact)
+    except RepoResolutionError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
 
 
 @app.command()
 def scan(
     changelog: str = typer.Option(..., "--changelog", help="Changelog path, URL, or raw text."),
-    repo: Path = typer.Option(Path("."), "--repo", help="Target repository directory."),
+    repo: str = typer.Option(".", "--repo", help="Local repository directory or remote Git URL."),
     provider: str | None = typer.Option(
         None, "--provider", help="Override LLM provider (gemini, openai, or local)."
     ),
@@ -407,42 +443,55 @@ def scan(
     json_output: bool = typer.Option(False, "--json", help="Print output as JSON."),
 ) -> None:
     """Dry-run Stage 1 & 2: extract rules and map blast radius without editing files."""
-    root = repo.resolve()
-    if not root.exists():
-        console.print(f"[red]Repository path not found:[/red] {root}")
-        raise typer.Exit(code=1)
-
-    cfg = _load_project_config(root)
-    if provider and provider.strip():
-        cfg = cfg.model_copy(update={"llm_provider": provider.strip().lower()})
-    if model and model.strip():
-        cfg = cfg.model_copy(update={"model_name": model.strip()})
     try:
-        extract_fn = _resolve_rule_extractor()
-        rules = _invoke_extractor(extract_fn, changelog, cfg, root)
-    except Exception as exc:
-        console.print(f"[red]Scan failed:[/red] {exc}")
+        with resolve_repo(repo, shallow=True) as resolved:
+            root = resolved.path
+            cfg = _load_project_config(root)
+            if provider and provider.strip():
+                cfg = cfg.model_copy(update={"llm_provider": provider.strip().lower()})
+            if model and model.strip():
+                cfg = cfg.model_copy(update={"model_name": model.strip()})
+
+            resolved_changelog = _resolve_changelog_input(
+                changelog, root, resolved.is_temporary
+            )
+            try:
+                extract_fn = _resolve_rule_extractor()
+                rules = _invoke_extractor(extract_fn, resolved_changelog, cfg, root)
+            except Exception as exc:
+                console.print(f"[red]Scan failed:[/red] {exc}")
+                raise typer.Exit(code=1) from exc
+
+            symbols = [rule.old_symbol for rule in rules]
+            impact = analyze_impact(
+                str(root), target_symbols=symbols, exclude_dirs=cfg.exclude_dirs
+            )
+
+            if json_output:
+                payload = {
+                    "rules": [r.model_dump() for r in rules],
+                    "impact": impact.model_dump(),
+                    "profile": {
+                        "languages": resolved.profile.languages,
+                        "manifests": resolved.profile.manifests,
+                        "suggested_test_command": resolved.profile.suggested_test_command,
+                    },
+                }
+                typer.echo(json.dumps(payload, indent=2))
+                return
+
+            _print_repo_profile(resolved)
+            _render_rules_table(rules)
+            _render_impact_summary(impact)
+            _render_impact_warnings(impact)
+    except RepoResolutionError as exc:
+        console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc
-
-    symbols = [rule.old_symbol for rule in rules]
-    impact = analyze_impact(str(root), target_symbols=symbols, exclude_dirs=cfg.exclude_dirs)
-
-    if json_output:
-        payload = {
-            "rules": [r.model_dump() for r in rules],
-            "impact": impact.model_dump(),
-        }
-        typer.echo(json.dumps(payload, indent=2))
-        return
-
-    _render_rules_table(rules)
-    _render_impact_summary(impact)
-    _render_impact_warnings(impact)
 
 
 def execute_migration(
     *,
-    repo: Path,
+    repo: Path | str,
     changelog: str,
     dry_run: bool = False,
     yes: bool = False,
@@ -460,11 +509,63 @@ def execute_migration(
     patch_fn: PatchFileFn | None = None,
     heal_fn: Callable[..., tuple[TestResult, list[PatchResult]]] | None = None,
 ) -> int:
-    """Orchestrate Stages 1-5 and return a process exit code."""
-    root = repo.resolve()
-    if not root.exists():
-        console.print(f"[red]Repository path not found:[/red] {root}")
+    """Orchestrate Stages 1-5 on a local folder or remote Git URL."""
+    try:
+        with resolve_repo(repo, shallow=dry_run) as resolved:
+            return _execute_migration_in_resolved_repo(
+                resolved=resolved,
+                changelog=changelog,
+                dry_run=dry_run,
+                yes=yes,
+                provider=provider,
+                model=model,
+                test_cmd=test_cmd,
+                no_test=no_test,
+                create_pr=create_pr,
+                base_branch=base_branch,
+                allow_dirty=allow_dirty,
+                sandbox=sandbox,
+                sandbox_image=sandbox_image,
+                extract_fn=extract_fn,
+                analyze_fn=analyze_fn,
+                patch_fn=patch_fn,
+                heal_fn=heal_fn,
+            )
+    except RepoResolutionError as exc:
+        console.print(f"[red]{exc}[/red]")
         return 1
+
+
+def _execute_migration_in_resolved_repo(
+    *,
+    resolved: ResolvedRepo,
+    changelog: str,
+    dry_run: bool = False,
+    yes: bool = False,
+    provider: str | None = None,
+    model: str | None = None,
+    test_cmd: str | None = None,
+    no_test: bool = False,
+    create_pr: bool = False,
+    base_branch: str | None = None,
+    allow_dirty: bool = False,
+    sandbox: str | None = None,
+    sandbox_image: str | None = None,
+    extract_fn: RuleExtractorFn | None = None,
+    analyze_fn: ImpactAnalyzerFn = analyze_impact,
+    patch_fn: PatchFileFn | None = None,
+    heal_fn: Callable[..., tuple[TestResult, list[PatchResult]]] | None = None,
+) -> int:
+    """Run Stages 1-5 inside an already resolved local or cloned repository."""
+    root = resolved.path
+    if resolved.is_temporary:
+        _print_repo_profile(resolved)
+        if not dry_run and not create_pr:
+            console.print(
+                "[yellow]Note: migrating a remote URL without --pr will remove the "
+                "temporary clone when finished; pass --pr to publish a Pull Request.[/yellow]"
+            )
+    resolved_changelog = _resolve_changelog_input(changelog, root, resolved.is_temporary)
 
     cfg = _load_project_config(root)
     if provider and provider.strip():
@@ -487,7 +588,7 @@ def execute_migration(
     patcher = patch_fn or _resolve_patch_file()
 
     console.print("[bold cyan][Stage 1: Extractor][/bold cyan] Extracting migration rules...")
-    rules = _invoke_extractor(extractor, changelog, cfg, root)
+    rules = _invoke_extractor(extractor, resolved_changelog, cfg, root)
     if not rules:
         console.print("[yellow]No breaking migration rules extracted. Nothing to do.[/yellow]")
         return 0
@@ -652,7 +753,7 @@ def execute_migration(
 @app.command()
 def migrate(
     changelog: str = typer.Option(..., "--changelog", help="Changelog path, URL, or raw text."),
-    repo: Path = typer.Option(Path("."), "--repo", help="Target repository directory."),
+    repo: str = typer.Option(".", "--repo", help="Local repository directory or remote Git URL."),
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Preview diffs in terminal without modifying files."
     ),

@@ -92,17 +92,47 @@ def _run_pipeline(repo_path: str, changelog: str) -> None:
     from patchpilot.code_editor import patch_file
     from patchpilot.code_graph import analyze_impact
     from patchpilot.config import load_config
+    from patchpilot.repo_resolver import (
+        cleanup_temp_dir,
+        clone_remote_repo,
+        detect_project_profile,
+        is_remote_repo_url,
+    )
     from patchpilot.rule_extractor import extract_rules
 
-    root = Path(repo_path).expanduser().resolve()
-    if not root.is_dir():
-        raise ValueError(f"Repository folder does not exist: {root}")
+    previous_temp = st.session_state.pop("patchpilot_temp_dir", None)
+    if previous_temp:
+        cleanup_temp_dir(Path(previous_temp))
+
+    cleaned_repo = repo_path.strip()
+    if not cleaned_repo:
+        raise ValueError("Enter a repository folder path or Git URL.")
     if not changelog.strip():
         raise ValueError("Enter a changelog URL, file path, or changelog text.")
 
+    if is_remote_repo_url(cleaned_repo):
+        with st.status(f"Cloning {cleaned_repo}...", expanded=True) as status:
+            root = clone_remote_repo(cleaned_repo)
+            st.session_state["patchpilot_temp_dir"] = str(root.parent)
+            status.update(label="Repository cloned.", state="complete")
+        profile = detect_project_profile(root)
+        changelog_input = changelog.strip()
+        if (
+            not changelog_input.startswith(("http://", "https://"))
+            and not Path(changelog_input).is_file()
+            and (root / changelog_input).is_file()
+        ):
+            changelog_input = str(root / changelog_input)
+    else:
+        root = Path(cleaned_repo).expanduser().resolve()
+        if not root.is_dir():
+            raise ValueError(f"Repository folder does not exist: {root}")
+        profile = detect_project_profile(root)
+        changelog_input = changelog.strip()
+
     config = load_config(root)
     with st.status("Extracting migration rules...", expanded=True) as status:
-        rules = extract_rules(changelog.strip(), config=config, repo_path=root)
+        rules = extract_rules(changelog_input, config=config, repo_path=root)
         status.update(label=f"Extracted {len(rules)} migration rule(s).", state="complete")
     if not rules:
         st.warning("No migration rules were found in this changelog.")
@@ -131,6 +161,7 @@ def _run_pipeline(repo_path: str, changelog: str) -> None:
         "impact": impact,
         "patches": patches,
         "config": config,
+        "profile": profile,
     }
 
 
@@ -265,7 +296,11 @@ def main() -> None:
     st.caption("Review a migration's impact, inspect the proposed edits, then verify them with tests.")
 
     with st.form("patchpilot_inputs"):
-        repo_path = st.text_input("Repository folder", value=str(Path.cwd()))
+        repo_path = st.text_input(
+            "Repository folder or Git URL",
+            value=str(Path.cwd()),
+            help="Enter a local repository path or remote Git URL (e.g. https://github.com/org/repo).",
+        )
         changelog = st.text_area(
             "Changelog URL, file path, or text",
             height=180,
