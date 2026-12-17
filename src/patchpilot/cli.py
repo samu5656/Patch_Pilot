@@ -124,6 +124,7 @@ def _write_config_file(repo_path: Path, cfg: ProjectConfig, force: bool) -> Path
         f'test_command = "{cfg.test_command}"\n'
         f"max_retries = {cfg.max_retries}\n"
         f'sandbox_mode = "{cfg.sandbox_mode}"\n'
+        f'sandbox_image = "{cfg.sandbox_image}"\n'
         f"exclude_dirs = [{excludes}]\n"
     )
     target.write_text(content, encoding="utf-8")
@@ -428,10 +429,11 @@ def execute_migration(
     base_branch: str | None = None,
     allow_dirty: bool = False,
     sandbox: str | None = None,
+    sandbox_image: str | None = None,
     extract_fn: RuleExtractorFn | None = None,
     analyze_fn: ImpactAnalyzerFn = analyze_impact,
     patch_fn: PatchFileFn | None = None,
-    heal_fn: Callable[..., tuple[TestResult, list[PatchResult]]] = run_and_heal,
+    heal_fn: Callable[..., tuple[TestResult, list[PatchResult]]] | None = None,
 ) -> int:
     """Orchestrate Stages 1-5 and return a process exit code."""
     root = repo.resolve()
@@ -444,6 +446,7 @@ def execute_migration(
         cfg = cfg.model_copy(update={"model_name": model.strip()})
     effective_test_cmd = test_cmd if test_cmd is not None else (cfg.test_command or None)
     effective_sandbox = sandbox or cfg.sandbox_mode
+    effective_sandbox_image = (sandbox_image or cfg.sandbox_image).strip() or cfg.sandbox_image
 
     if not dry_run and not allow_dirty and is_git_repo(str(root)):
         if has_uncommitted_changes(str(root)):
@@ -536,15 +539,18 @@ def execute_migration(
             )
 
         try:
-            test_result, raw_healed = heal_fn(
-                str(root),
-                impact=impact,
-                rules=rules,
-                patch_fn=patch_with_config,
-                test_command=effective_test_cmd,
-                max_retries=cfg.max_retries,
-                sandbox_mode=effective_sandbox,
-            )
+            active_heal_fn = heal_fn or run_and_heal
+            heal_kwargs: dict[str, Any] = {
+                "impact": impact,
+                "rules": rules,
+                "patch_fn": patch_with_config,
+                "test_command": effective_test_cmd,
+                "max_retries": cfg.max_retries,
+                "sandbox_mode": effective_sandbox,
+            }
+            if "sandbox_image" in inspect.signature(active_heal_fn).parameters:
+                heal_kwargs["sandbox_image"] = effective_sandbox_image
+            test_result, raw_healed = active_heal_fn(str(root), **heal_kwargs)
             healed_patches = [
                 PatchResult(
                     file_path=_normalize_repo_rel(p.file_path, root),
@@ -639,6 +645,9 @@ def migrate(
     sandbox: str | None = typer.Option(
         None, "--sandbox", help="Test sandbox mode: local or docker."
     ),
+    sandbox_image: str | None = typer.Option(
+        None, "--sandbox-image", help="Docker image used when --sandbox docker is active."
+    ),
 ) -> None:
     """Run the full PatchPilot migration pipeline on a repository."""
     try:
@@ -654,6 +663,7 @@ def migrate(
             base_branch=base,
             allow_dirty=allow_dirty,
             sandbox=sandbox,
+            sandbox_image=sandbox_image,
         )
     except Exception as exc:
         console.print(f"[red]Migration error:[/red] {exc}")

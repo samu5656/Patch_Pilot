@@ -36,3 +36,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests", "sample_repo"]
 pythonpath = ["src"]
+markers = [
+    "live: tests hitting a real LLM endpoint (skipped by default; run with `pytest -m live`)",
+]
+addopts = "-m 'not live'"

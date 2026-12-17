@@ -19,6 +19,8 @@ from patchpilot.protocols import PatchFileFn
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_SANDBOX_IMAGE = "patchpilot-sandbox:latest"
+
 # Matches `path/to/file.py:123:` or `FAILED path/to/file.py::test_name` or `File "path.py", line 12`.
 _TRACE_PATTERNS = [
     re.compile(r'File "([^"]+\.py)", line \d+'),
@@ -27,7 +29,12 @@ _TRACE_PATTERNS = [
 ]
 
 
-def _build_command(test_command: str | None, sandbox_mode: str, root: Path) -> list[str]:
+def _build_command(
+    test_command: str | None,
+    sandbox_mode: str,
+    root: Path,
+    sandbox_image: str = DEFAULT_SANDBOX_IMAGE,
+) -> list[str]:
     """Build the argv list for local or Docker test execution."""
     if test_command and test_command.strip():
         parts = shlex.split(test_command.strip())
@@ -41,6 +48,7 @@ def _build_command(test_command: str | None, sandbox_mode: str, root: Path) -> l
 
     if sandbox_mode == "docker":
         mount_path = root.resolve().as_posix()
+        image = (sandbox_image or DEFAULT_SANDBOX_IMAGE).strip() or DEFAULT_SANDBOX_IMAGE
         return [
             "docker",
             "run",
@@ -51,7 +59,7 @@ def _build_command(test_command: str | None, sandbox_mode: str, root: Path) -> l
             f"{mount_path}:/app",
             "-w",
             "/app",
-            "python:3.11-slim",
+            image,
             *parts,
         ]
     return parts
@@ -100,6 +108,7 @@ def run_tests(
     test_command: str | None = None,
     sandbox_mode: str = "local",
     timeout: int = 60,
+    sandbox_image: str = DEFAULT_SANDBOX_IMAGE,
 ) -> TestResult:
     """Execute the target repository's test suite and return a structured `TestResult`.
 
@@ -108,6 +117,7 @@ def run_tests(
         test_command: Custom test command; defaults to `sys.executable -m pytest`.
         sandbox_mode: `"local"` (default subprocess) or `"docker"` (`--network none`).
         timeout: Maximum seconds allowed before aborting the test command.
+        sandbox_image: Docker image used when `sandbox_mode == "docker"`.
     """
     root = Path(repo_path).resolve()
     if not root.exists():
@@ -115,7 +125,8 @@ def run_tests(
     if sandbox_mode not in {"local", "docker"}:
         raise ValueError(f"Unsupported sandbox_mode: {sandbox_mode!r}")
 
-    argv = _build_command(test_command, sandbox_mode, root)
+    resolved_image = (sandbox_image or DEFAULT_SANDBOX_IMAGE).strip() or DEFAULT_SANDBOX_IMAGE
+    argv = _build_command(test_command, sandbox_mode, root, sandbox_image=resolved_image)
     logger.info("[Stage 4: Verifier] Running tests: %s", " ".join(argv))
 
     try:
@@ -148,7 +159,10 @@ def run_tests(
     combined = f"{completed.stdout}\n{completed.stderr}"
     stderr_text = completed.stderr
     if sandbox_mode == "docker" and completed.returncode in {125, 127}:
-        hint = "Ensure Docker daemon is running and `python:3.11-slim` is available."
+        hint = (
+            f"Ensure Docker daemon is running and sandbox image {resolved_image!r} is built "
+            f"(e.g. `docker build -f Dockerfile.sandbox -t {resolved_image} .`)."
+        )
         stderr_text = f"{stderr_text.rstrip()}\n{hint}".strip()
 
     failing_files = (
@@ -209,6 +223,7 @@ def run_and_heal(
     max_retries: int = 3,
     sandbox_mode: str = "local",
     timeout: int = 60,
+    sandbox_image: str = DEFAULT_SANDBOX_IMAGE,
 ) -> tuple[TestResult, list[PatchResult]]:
     """Run tests and iteratively heal Knowledge Graph failures up to `max_retries`.
 
@@ -225,6 +240,7 @@ def run_and_heal(
         test_command=test_command,
         sandbox_mode=sandbox_mode,
         timeout=timeout,
+        sandbox_image=sandbox_image,
     )
     if last_result.passed:
         return last_result, applied_patches
@@ -288,6 +304,7 @@ def run_and_heal(
             test_command=test_command,
             sandbox_mode=sandbox_mode,
             timeout=timeout,
+            sandbox_image=sandbox_image,
         )
         if last_result.passed:
             return last_result, applied_patches

@@ -426,3 +426,48 @@ def test_cli_migrate_with_pr_flag_commits_and_opens_pr(
         text=True,
     )
     assert patched_status.stdout.strip() == ""
+
+
+def test_cli_migrate_forwards_sandbox_image_option(tmp_path: Path, monkeypatch) -> None:
+    repo = _copy_sample_repo(tmp_path, init_git=True)
+    captured: dict[str, str] = {}
+
+    def fake_heal(
+        repo_path,
+        *,
+        impact,
+        rules,
+        patch_fn,
+        test_command=None,
+        max_retries=3,
+        sandbox_mode="local",
+        sandbox_image="patchpilot-sandbox:latest",
+    ):
+        captured["sandbox_mode"] = sandbox_mode
+        captured["sandbox_image"] = sandbox_image
+        return RunnerTestResult(passed=True, exit_code=0), []
+
+    monkeypatch.setattr("patchpilot.cli._resolve_rule_extractor", lambda: _fake_extractor)
+    monkeypatch.setattr("patchpilot.cli._resolve_patch_file", lambda: _fake_patcher)
+    monkeypatch.setattr("patchpilot.cli.run_and_heal", fake_heal)
+
+    res = runner.invoke(
+        app,
+        [
+            "migrate",
+            "--changelog",
+            str(repo / "changelog.txt"),
+            "--repo",
+            str(repo),
+            "--yes",
+            "--sandbox",
+            "docker",
+            "--sandbox-image",
+            "custom/sandbox:v1",
+        ],
+    )
+    assert res.exit_code == 0
+    assert captured == {
+        "sandbox_mode": "docker",
+        "sandbox_image": "custom/sandbox:v1",
+    }

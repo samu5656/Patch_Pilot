@@ -166,7 +166,17 @@ def test_extract_failing_files_and_docker_command_builder(tmp_path: Path) -> Non
 
     docker_cmd = _build_command(None, sandbox_mode="docker", root=tmp_path)
     assert docker_cmd[:5] == ["docker", "run", "--rm", "--network", "none"]
+    assert "patchpilot-sandbox:latest" in docker_cmd
     assert docker_cmd[-3:] == ["python", "-m", "pytest"]
+
+    custom_cmd = _build_command(
+        "pytest -q",
+        sandbox_mode="docker",
+        root=tmp_path,
+        sandbox_image="myorg/test-img:3.12",
+    )
+    assert "myorg/test-img:3.12" in custom_cmd
+    assert custom_cmd[-2:] == ["pytest", "-q"]
 
 
 def test_run_tests_missing_repo_raises(tmp_path: Path) -> None:

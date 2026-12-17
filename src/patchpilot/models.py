@@ -98,3 +98,4 @@ class ProjectConfig(BaseModel):
     exclude_dirs: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDE_DIRS))
     max_retries: int = 3
     sandbox_mode: str = "local"
+    sandbox_image: str = "patchpilot-sandbox:latest"

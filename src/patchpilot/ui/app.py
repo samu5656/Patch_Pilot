@@ -164,6 +164,7 @@ def _apply_and_verify(run: dict[str, Any]) -> None:
                 test_command=run["config"].test_command or None,
                 max_retries=run["config"].max_retries,
                 sandbox_mode=run["config"].sandbox_mode,
+                sandbox_image=run["config"].sandbox_image,
             )
             status.update(
                 label=("Tests passed." if result.passed else "Tests failed; restoring previewed files."),

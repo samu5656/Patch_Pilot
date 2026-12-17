@@ -42,6 +42,7 @@ def test_config_write_and_load_roundtrip(tmp_path: Path) -> None:
         test_command="pytest -q",
         max_retries=5,
         sandbox_mode="local",
+        sandbox_image="custom-sandbox:3.12",
     )
     written = write_default_config(tmp_path, config=custom)
     assert written == tmp_path / ".patchpilot.toml"
@@ -51,6 +52,7 @@ def test_config_write_and_load_roundtrip(tmp_path: Path) -> None:
     assert loaded.model_name == "gpt-4o-mini"
     assert loaded.test_command == "pytest -q"
     assert loaded.max_retries == 5
+    assert loaded.sandbox_image == "custom-sandbox:3.12"
 
     with pytest.raises(FileExistsError):
         write_default_config(tmp_path, config=custom, force=False)

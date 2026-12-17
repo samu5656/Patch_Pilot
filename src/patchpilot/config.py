@@ -114,6 +114,7 @@ def write_default_config(
         f'test_command = "{cfg.test_command}"\n'
         f"max_retries = {cfg.max_retries}\n"
         f'sandbox_mode = "{cfg.sandbox_mode}"\n'
+        f'sandbox_image = "{cfg.sandbox_image}"\n'
         f"exclude_dirs = [{excludes}]\n"
     )
     target.write_text(content, encoding="utf-8")
