@@ -20,6 +20,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
+from rich.text import Text
 from rich.tree import Tree
 
 from patchpilot import __version__
@@ -224,6 +225,20 @@ def _render_impact_summary(impact: ImpactReport) -> None:
     console.print(tree)
 
 
+def _render_impact_warnings(impact: ImpactReport) -> None:
+    """Show unresolved static-analysis cases that need manual review."""
+    if not impact.warnings:
+        return
+    warning_text = Text("\n".join(f"- {warning}" for warning in impact.warnings))
+    console.print(
+        Panel(
+            warning_text,
+            title="Static-analysis warnings (manual review required)",
+            border_style="yellow",
+        )
+    )
+
+
 def _compute_diff_text(patch: PatchResult) -> str:
     """Return `patch.unified_diff` or generate a unified diff on the fly."""
     if patch.unified_diff.strip():
@@ -356,6 +371,7 @@ def graph(
             typer.echo(impact.model_dump_json(indent=2))
             return
         _render_impact_summary(impact)
+        _render_impact_warnings(impact)
         return
 
     dep_graph = build_dependency_graph(str(root), exclude_dirs=cfg.exclude_dirs)
@@ -376,6 +392,8 @@ def graph(
     else:
         tree.add("[dim]No local import edges found.[/dim]")
     console.print(tree)
+    impact = analyze_impact(str(root), target_symbols=[], exclude_dirs=cfg.exclude_dirs)
+    _render_impact_warnings(impact)
 
 
 @app.command()
@@ -414,6 +432,7 @@ def scan(
 
     _render_rules_table(rules)
     _render_impact_summary(impact)
+    _render_impact_warnings(impact)
 
 
 def execute_migration(

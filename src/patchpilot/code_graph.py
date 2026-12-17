@@ -7,6 +7,7 @@ LLM calls) to map file imports and locate direct and downstream call sites.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +29,9 @@ class _FileAnalysis:
     symbol_aliases: dict[str, str] = field(default_factory=dict)
     # Maps 1-based line number -> set of called symbol names on that line.
     calls_by_line: dict[int, set[str]] = field(default_factory=dict)
+    call_reasons_by_line: dict[int, str] = field(default_factory=dict)
+    dynamic_import_reasons: dict[str, str] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
 
 def _is_excluded(rel_path: Path, exclude_set: set[str]) -> bool:
@@ -128,8 +132,69 @@ class _ModuleVisitor(ast.NodeVisitor):
                 # Handle `from pkg import submodule` where `pkg.submodule` is a file.
                 self.analysis.imported_modules.add(f"{resolved_mod}.{alias.name}")
             local_name = alias.asname or alias.name
-            self.analysis.symbol_aliases[local_name] = alias.name
+            original_name = alias.name
+            if resolved_mod == "importlib" and alias.name == "import_module":
+                original_name = "importlib.import_module"
+            elif resolved_mod == "builtins" and alias.name in {"getattr", "__import__"}:
+                original_name = alias.name
+            self.analysis.symbol_aliases[local_name] = original_name
         self.generic_visit(node)
+
+    def _resolved_call_names(self, func: ast.AST) -> set[str]:
+        """Return the direct and imported-alias names for a called function."""
+        names: set[str] = set()
+        if isinstance(func, ast.Name):
+            names.add(func.id)
+            if func.id in self.analysis.symbol_aliases:
+                names.add(self.analysis.symbol_aliases[func.id])
+        elif isinstance(func, ast.Attribute):
+            chain = _extract_attr_chain(func)
+            if chain:
+                names.add(".".join(chain))
+                names.add(chain[-1])
+                original_root = self.analysis.symbol_aliases.get(chain[0])
+                if original_root:
+                    names.add(".".join([original_root, *chain[1:]]))
+        return names
+
+    def _warn_dynamic_target(self, kind: str, node: ast.Call, argument: ast.AST | None) -> None:
+        """Report unresolved import/reflection targets without inferring their values."""
+        target_text = ast.unparse(argument) if argument is not None else "<missing argument>"
+        self.analysis.warnings.append(
+            f"{self.analysis.rel_path}:{node.lineno}: dynamic {kind} target "
+            f"{target_text!r} cannot be resolved statically; review this usage manually."
+        )
+
+    def _record_dynamic_import(self, node: ast.Call) -> None:
+        """Resolve a literal import target as a module dependency, if it is local."""
+        name_node = node.args[0] if node.args else next(
+            (keyword.value for keyword in node.keywords if keyword.arg == "name"),
+            None,
+        )
+        if not isinstance(name_node, ast.Constant) or not isinstance(name_node.value, str):
+            self._warn_dynamic_target("import", node, name_node)
+            return
+
+        module_name = name_node.value
+        if module_name.startswith("."):
+            package_node = node.args[1] if len(node.args) > 1 else next(
+                (keyword.value for keyword in node.keywords if keyword.arg == "package"),
+                None,
+            )
+            if not isinstance(package_node, ast.Constant) or not isinstance(package_node.value, str):
+                self._warn_dynamic_target("relative import", node, package_node)
+                return
+            try:
+                module_name = importlib.util.resolve_name(module_name, package_node.value)
+            except (ImportError, ValueError):
+                self._warn_dynamic_target("relative import", node, name_node)
+                return
+
+        self.analysis.imported_modules.add(module_name)
+        self.analysis.dynamic_import_reasons[module_name] = (
+            f"Dynamically imports local module {module_name!r} at line {node.lineno} "
+            "using a constant string target."
+        )
 
     def visit_Call(self, node: ast.Call) -> None:
         line_calls = self.analysis.calls_by_line.setdefault(node.lineno, set())
@@ -147,6 +212,22 @@ class _ModuleVisitor(ast.NodeVisitor):
                 root_alias = self.analysis.symbol_aliases.get(chain[0])
                 if root_alias:
                     line_calls.add(".".join([root_alias, *chain[1:]]))
+
+        call_names = self._resolved_call_names(node.func)
+        if "importlib.import_module" in call_names:
+            self._record_dynamic_import(node)
+        elif "__import__" in call_names:
+            self._record_dynamic_import(node)
+        elif "getattr" in call_names:
+            attribute_node = node.args[1] if len(node.args) > 1 else None
+            if isinstance(attribute_node, ast.Constant) and isinstance(attribute_node.value, str):
+                line_calls.add(attribute_node.value)
+                self.analysis.call_reasons_by_line[node.lineno] = (
+                    f"Resolves attribute {attribute_node.value!r} with getattr() "
+                    f"at line {node.lineno}."
+                )
+            else:
+                self._warn_dynamic_target("getattr attribute", node, attribute_node)
         self.generic_visit(node)
 
 
@@ -161,7 +242,7 @@ def _discover_python_files(root: Path, exclude_set: set[str]) -> list[Path]:
 
 
 def _parse_repo_files(
-    root: Path, py_files: list[Path]
+    root: Path, py_files: list[Path], warnings: list[str] | None = None
 ) -> dict[str, _FileAnalysis]:
     """Parse each Python file safely, skipping unreadable or invalid-syntax files."""
     analyses: dict[str, _FileAnalysis] = {}
@@ -171,7 +252,14 @@ def _parse_repo_files(
             source = full_path.read_text(encoding="utf-8")
             tree = ast.parse(source, filename=rel_path.as_posix())
         except (OSError, UnicodeDecodeError, SyntaxError) as exc:
-            logger.warning("Skipping %s during AST scan: %s", rel_path, exc)
+            line = f":{exc.lineno}" if isinstance(exc, SyntaxError) and exc.lineno else ""
+            warning = (
+                f"{rel_path.as_posix()}{line}: skipped during AST scan because it could "
+                f"not be read or parsed ({exc})."
+            )
+            if warnings is not None:
+                warnings.append(warning)
+            logger.warning("%s", warning)
             continue
         visitor = _ModuleVisitor(rel_path)
         visitor.visit(tree)
@@ -192,7 +280,10 @@ def _build_graph(
         for mod_name in analysis.imported_modules:
             callee_path = module_index.get(mod_name)
             if callee_path and callee_path != caller_path and callee_path in analyses:
-                graph.add_edge(caller_path, callee_path)
+                reason = analysis.dynamic_import_reasons.get(
+                    mod_name, f"Imports local module {mod_name!r}."
+                )
+                graph.add_edge(caller_path, callee_path, reason=reason)
     return graph
 
 
@@ -246,8 +337,12 @@ def analyze_impact(
     exclude_set = set(DEFAULT_EXCLUDE_DIRS if exclude_dirs is None else exclude_dirs)
     py_files = _discover_python_files(root, exclude_set)
     module_index = _build_module_index(py_files)
-    analyses = _parse_repo_files(root, py_files)
+    warnings: list[str] = []
+    analyses = _parse_repo_files(root, py_files, warnings)
     graph = _build_graph(analyses, module_index)
+
+    for analysis in analyses.values():
+        warnings.extend(analysis.warnings)
 
     normalized_targets = {sym.strip() for sym in target_symbols if sym.strip()}
     symbol_locations: dict[str, list[int]] = {}
@@ -276,10 +371,57 @@ def analyze_impact(
         path for path in dependent_nodes if is_test_file(path)
     }
 
+    reasons: dict[str, str] = {}
+    for path in sorted(symbol_locations):
+        analysis = analyses[path]
+        target_lines = _match_target_lines(analysis, normalized_targets)
+        line_reasons: list[str] = []
+        for lineno in target_lines:
+            specific = analysis.call_reasons_by_line.get(lineno)
+            if specific:
+                line_reasons.append(specific)
+                continue
+            calls = analysis.calls_by_line.get(lineno, set())
+            matched = sorted(
+                call
+                for call in calls
+                if call in normalized_targets or call.split(".")[-1] in normalized_targets
+            )
+            line_reasons.append(
+                f"Calls deprecated symbol(s) {', '.join(matched)} at line {lineno}."
+            )
+        reasons[path] = " ".join(line_reasons)
+
+    def dependency_reason(path: str) -> str:
+        reachable = [
+            target for target in sorted(direct_set)
+            if path in graph and target in graph and nx.has_path(graph, path, target)
+        ]
+        if not reachable:
+            return "Connected to the migration impact graph."
+        target = min(reachable, key=lambda item: len(nx.shortest_path(graph, path, item)))
+        chain = nx.shortest_path(graph, path, target)
+        edge_reasons = [
+            graph[source][destination].get("reason", "Imports a local dependency.")
+            for source, destination in zip(chain, chain[1:])
+        ]
+        return (
+            f"Depends on direct file {target!r} via dependency path "
+            f"{' -> '.join(chain)}. Evidence: {'; '.join(edge_reasons)}"
+        )
+
+    for path in sorted(downstream_set):
+        reasons[path] = dependency_reason(path)
+    for path in sorted(test_set):
+        if path not in reasons:
+            reasons[path] = dependency_reason(path)
+
     return ImpactReport(
         direct_files=sorted(direct_set),
         downstream_files=sorted(downstream_set),
         test_files=sorted(test_set),
         graph_edges=sorted((str(u), str(v)) for u, v in graph.edges()),
         symbol_locations=dict(sorted(symbol_locations.items())),
+        warnings=warnings,
+        reasons=dict(sorted(reasons.items())),
     )

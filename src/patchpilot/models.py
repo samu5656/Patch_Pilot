@@ -66,6 +66,8 @@ class ImpactReport(BaseModel):
         default_factory=dict,
         description="Mapping of relative file path to 1-based line numbers calling target symbols.",
     )
+    warnings: list[str] = Field(default_factory=list)
+    reasons: dict[str, str] = Field(default_factory=dict)
 
 
 class PatchResult(BaseModel):
