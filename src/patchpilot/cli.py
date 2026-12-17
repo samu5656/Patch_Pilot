@@ -24,7 +24,19 @@ from rich.text import Text
 from rich.tree import Tree
 
 from patchpilot import __version__
+from patchpilot.benchmark import (
+    BenchmarkSummary,
+    load_custom_benchmark_cases,
+    run_benchmark_suite,
+    save_benchmark_report,
+)
 from patchpilot.code_graph import analyze_impact, build_dependency_graph
+from patchpilot.dependency_scanner import (
+    DependencyDiscoveryReport,
+    discover_dependency_changelog,
+    generate_manifest_patches,
+)
+from patchpilot.env_manager import isolated_test_env
 from patchpilot.git_pr import (
     GitPRError,
     build_pr_body,
@@ -380,6 +392,68 @@ def _print_repo_profile(resolved: ResolvedRepo) -> None:
     )
 
 
+def _render_dependency_report(report: DependencyDiscoveryReport) -> None:
+    """Render manifest dependencies, upstream version gaps, and discovery warnings."""
+    if report.advisories:
+        table = Table(title="Dependency Intelligence (Stage 0)", show_lines=True)
+        table.add_column("Package", style="cyan", no_wrap=True)
+        table.add_column("Ecosystem", style="dim", no_wrap=True)
+        table.add_column("Declared -> Latest", style="yellow")
+        table.add_column("Update", style="magenta", no_wrap=True)
+        table.add_column("Used", style="green", no_wrap=True)
+        table.add_column("Release Notes", style="white")
+        for adv in report.advisories:
+            cur = adv.current_spec or adv.current_version or "unpinned"
+            lat = adv.latest_version or "?"
+            notes_col = adv.changelog_url or ("fetched" if adv.release_notes else "none")
+            table.add_row(
+                adv.package,
+                adv.ecosystem,
+                f"{cur} -> {lat}",
+                adv.update_type,
+                "yes" if adv.is_imported else "no",
+                notes_col,
+            )
+        console.print(table)
+    elif report.dependencies:
+        console.print(
+            f"[dim]Found {len(report.dependencies)} manifest dependencies; none inspected.[/dim]"
+        )
+
+    if report.warnings:
+        warning_text = Text("\n".join(f"- {w}" for w in report.warnings))
+        console.print(
+            Panel(
+                warning_text,
+                title="Dependency discovery notices",
+                border_style="yellow",
+            )
+        )
+
+
+def _resolve_changelog_or_discover(
+    *,
+    changelog: str | None,
+    root: Path,
+    is_temporary: bool,
+    silent: bool = False,
+) -> tuple[str | None, DependencyDiscoveryReport | None]:
+    """Return changelog input from CLI flag or auto-discover from manifests."""
+    if changelog and changelog.strip():
+        return _resolve_changelog_input(changelog, root, is_temporary), None
+
+    if not silent:
+        console.print(
+            "[bold cyan][Stage 0: Dependency Intelligence][/bold cyan] "
+            "No --changelog provided; scanning manifests and upstream release notes..."
+        )
+    report = discover_dependency_changelog(root)
+    if not silent:
+        _render_dependency_report(report)
+    synthetic = report.synthetic_changelog.strip()
+    return (synthetic or None), report
+
+
 @app.command()
 def graph(
     repo: str = typer.Option(".", "--repo", help="Local repository directory or remote Git URL."),
@@ -433,8 +507,36 @@ def graph(
 
 
 @app.command()
+def deps(
+    repo: str = typer.Option(".", "--repo", help="Local repository directory or remote Git URL."),
+    include_dev: bool = typer.Option(
+        False, "--include-dev", help="Also inspect dev/optional dependencies."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Print output as JSON."),
+) -> None:
+    """Inspect dependency manifests and check PyPI/npm for potential breaking updates."""
+    try:
+        with resolve_repo(repo, shallow=True) as resolved:
+            report = discover_dependency_changelog(
+                resolved.path, include_dev=include_dev
+            )
+            if json_output:
+                typer.echo(report.model_dump_json(indent=2))
+                return
+            _print_repo_profile(resolved)
+            _render_dependency_report(report)
+    except RepoResolutionError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+
+@app.command()
 def scan(
-    changelog: str = typer.Option(..., "--changelog", help="Changelog path, URL, or raw text."),
+    changelog: str | None = typer.Option(
+        None,
+        "--changelog",
+        help="Changelog path, URL, or raw text. Omit to auto-discover from manifests.",
+    ),
     repo: str = typer.Option(".", "--repo", help="Local repository directory or remote Git URL."),
     provider: str | None = typer.Option(
         None, "--provider", help="Override LLM provider (gemini, openai, or local)."
@@ -452,9 +554,32 @@ def scan(
             if model and model.strip():
                 cfg = cfg.model_copy(update={"model_name": model.strip()})
 
-            resolved_changelog = _resolve_changelog_input(
-                changelog, root, resolved.is_temporary
+            resolved_changelog, dep_report = _resolve_changelog_or_discover(
+                changelog=changelog,
+                root=root,
+                is_temporary=resolved.is_temporary,
+                silent=json_output,
             )
+            if resolved_changelog is None:
+                if json_output:
+                    payload = {
+                        "rules": [],
+                        "impact": ImpactReport().model_dump(),
+                        "profile": {
+                            "languages": resolved.profile.languages,
+                            "manifests": resolved.profile.manifests,
+                            "suggested_test_command": resolved.profile.suggested_test_command,
+                        },
+                        "dependencies": dep_report.model_dump() if dep_report else None,
+                    }
+                    typer.echo(json.dumps(payload, indent=2))
+                    return
+                _print_repo_profile(resolved)
+                console.print(
+                    "[green]No outdated dependencies or upstream release notes found to analyze.[/green]"
+                )
+                return
+
             try:
                 extract_fn = _resolve_rule_extractor()
                 rules = _invoke_extractor(extract_fn, resolved_changelog, cfg, root)
@@ -477,6 +602,8 @@ def scan(
                         "suggested_test_command": resolved.profile.suggested_test_command,
                     },
                 }
+                if dep_report is not None:
+                    payload["dependencies"] = dep_report.model_dump()
                 typer.echo(json.dumps(payload, indent=2))
                 return
 
@@ -492,7 +619,7 @@ def scan(
 def execute_migration(
     *,
     repo: Path | str,
-    changelog: str,
+    changelog: str | None = None,
     dry_run: bool = False,
     yes: bool = False,
     provider: str | None = None,
@@ -504,6 +631,8 @@ def execute_migration(
     allow_dirty: bool = False,
     sandbox: str | None = None,
     sandbox_image: str | None = None,
+    install_deps: bool = False,
+    update_manifests: bool = True,
     extract_fn: RuleExtractorFn | None = None,
     analyze_fn: ImpactAnalyzerFn = analyze_impact,
     patch_fn: PatchFileFn | None = None,
@@ -526,6 +655,8 @@ def execute_migration(
                 allow_dirty=allow_dirty,
                 sandbox=sandbox,
                 sandbox_image=sandbox_image,
+                install_deps=install_deps,
+                update_manifests=update_manifests,
                 extract_fn=extract_fn,
                 analyze_fn=analyze_fn,
                 patch_fn=patch_fn,
@@ -539,7 +670,7 @@ def execute_migration(
 def _execute_migration_in_resolved_repo(
     *,
     resolved: ResolvedRepo,
-    changelog: str,
+    changelog: str | None,
     dry_run: bool = False,
     yes: bool = False,
     provider: str | None = None,
@@ -551,6 +682,8 @@ def _execute_migration_in_resolved_repo(
     allow_dirty: bool = False,
     sandbox: str | None = None,
     sandbox_image: str | None = None,
+    install_deps: bool = False,
+    update_manifests: bool = True,
     extract_fn: RuleExtractorFn | None = None,
     analyze_fn: ImpactAnalyzerFn = analyze_impact,
     patch_fn: PatchFileFn | None = None,
@@ -565,7 +698,6 @@ def _execute_migration_in_resolved_repo(
                 "[yellow]Note: migrating a remote URL without --pr will remove the "
                 "temporary clone when finished; pass --pr to publish a Pull Request.[/yellow]"
             )
-    resolved_changelog = _resolve_changelog_input(changelog, root, resolved.is_temporary)
 
     cfg = _load_project_config(root)
     if provider and provider.strip():
@@ -583,6 +715,17 @@ def _execute_migration_in_resolved_repo(
                 "Commit/stash your work, use --dry-run, or pass --allow-dirty."
             )
             return 1
+
+    resolved_changelog, _dep_report = _resolve_changelog_or_discover(
+        changelog=changelog,
+        root=root,
+        is_temporary=resolved.is_temporary,
+    )
+    if resolved_changelog is None:
+        console.print(
+            "[green]No outdated dependencies or upstream release notes found to migrate.[/green]"
+        )
+        return 0
 
     extractor = extract_fn or _resolve_rule_extractor()
     patcher = patch_fn or _resolve_patch_file()
@@ -623,8 +766,14 @@ def _execute_migration_in_resolved_repo(
         )
 
     _render_patch_preview(direct_patches)
+    manifest_patches: list[PatchResult] = []
+    if _dep_report is not None and update_manifests:
+        manifest_patches = generate_manifest_patches(root, _dep_report.advisories)
+        if manifest_patches:
+            _render_patch_preview(manifest_patches)
+
     changed_direct_patches = [
-        p for p in direct_patches if p.updated_code != p.original_code
+        p for p in [*direct_patches, *manifest_patches] if p.updated_code != p.original_code
     ]
     if not changed_direct_patches:
         console.print("[green]All flagged files already match the target API.[/green]")
@@ -668,17 +817,37 @@ def _execute_migration_in_resolved_repo(
 
         try:
             active_heal_fn = heal_fn or run_and_heal
-            heal_kwargs: dict[str, Any] = {
-                "impact": impact,
-                "rules": rules,
-                "patch_fn": patch_with_config,
-                "test_command": effective_test_cmd,
-                "max_retries": cfg.max_retries,
-                "sandbox_mode": effective_sandbox,
-            }
-            if "sandbox_image" in inspect.signature(active_heal_fn).parameters:
-                heal_kwargs["sandbox_image"] = effective_sandbox_image
-            test_result, raw_healed = active_heal_fn(str(root), **heal_kwargs)
+            with isolated_test_env(
+                root, enabled=install_deps and effective_sandbox == "local"
+            ) as env_setup:
+                if env_setup.installed_steps:
+                    console.print(
+                        "[dim]Isolated test env ready: "
+                        + ", ".join(env_setup.installed_steps)
+                        + "[/dim]"
+                    )
+                for env_warn in env_setup.warnings:
+                    console.print(f"[yellow]{env_warn}[/yellow]")
+
+                heal_kwargs: dict[str, Any] = {
+                    "impact": impact,
+                    "rules": rules,
+                    "patch_fn": patch_with_config,
+                    "test_command": effective_test_cmd,
+                    "max_retries": cfg.max_retries,
+                    "sandbox_mode": effective_sandbox,
+                }
+                sig_params = inspect.signature(active_heal_fn).parameters
+                accepts_kwargs = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                )
+                if "sandbox_image" in sig_params or accepts_kwargs:
+                    heal_kwargs["sandbox_image"] = effective_sandbox_image
+                if (
+                    "python_executable" in sig_params or accepts_kwargs
+                ) and env_setup.python_executable is not None:
+                    heal_kwargs["python_executable"] = env_setup.python_executable
+                test_result, raw_healed = active_heal_fn(str(root), **heal_kwargs)
             healed_patches = [
                 PatchResult(
                     file_path=_normalize_repo_rel(p.file_path, root),
@@ -752,7 +921,11 @@ def _execute_migration_in_resolved_repo(
 
 @app.command()
 def migrate(
-    changelog: str = typer.Option(..., "--changelog", help="Changelog path, URL, or raw text."),
+    changelog: str | None = typer.Option(
+        None,
+        "--changelog",
+        help="Changelog path, URL, or raw text. Omit to auto-discover from manifests.",
+    ),
     repo: str = typer.Option(".", "--repo", help="Local repository directory or remote Git URL."),
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Preview diffs in terminal without modifying files."
@@ -779,6 +952,16 @@ def migrate(
     sandbox_image: str | None = typer.Option(
         None, "--sandbox-image", help="Docker image used when --sandbox docker is active."
     ),
+    install_deps: bool = typer.Option(
+        False,
+        "--install-deps",
+        help="Install repo dependencies in an isolated temp env before running tests.",
+    ),
+    update_manifests: bool = typer.Option(
+        True,
+        "--update-manifests/--no-update-manifests",
+        help="Update outdated manifest versions when running auto-discovered migrations.",
+    ),
 ) -> None:
     """Run the full PatchPilot migration pipeline on a repository."""
     try:
@@ -796,6 +979,8 @@ def migrate(
             allow_dirty=allow_dirty,
             sandbox=sandbox,
             sandbox_image=sandbox_image,
+            install_deps=install_deps,
+            update_manifests=update_manifests,
         )
     except Exception as exc:
         console.print(f"[red]Migration error:[/red] {exc}")
@@ -803,6 +988,109 @@ def migrate(
 
     if code != 0:
         raise typer.Exit(code=code)
+
+
+def _render_benchmark_summary(summary: BenchmarkSummary) -> None:
+    """Display per-case and aggregate benchmark metrics in a Rich table."""
+    table = Table(
+        title=f"PatchPilot Benchmark Scorecard ({summary.mode}: {summary.provider}/{summary.model_name})",
+        show_lines=True,
+    )
+    table.add_column("Case", style="cyan", no_wrap=True)
+    table.add_column("Status", style="bold", no_wrap=True)
+    table.add_column("Blast Precision", justify="right")
+    table.add_column("Blast Recall", justify="right")
+    table.add_column("Blast F1", justify="right")
+    table.add_column("Healed", justify="right")
+    table.add_column("Tokens", justify="right")
+    table.add_column("Duration (s)", justify="right")
+
+    for res in summary.results:
+        status = "[green]PASS[/green]" if res.passed else "[red]FAIL[/red]"
+        table.add_row(
+            res.case_id,
+            status,
+            f"{res.blast_radius.precision:.2f}",
+            f"{res.blast_radius.recall:.2f}",
+            f"{res.blast_radius.f1:.2f}",
+            str(res.healed_files),
+            str(res.llm_usage.total_tokens),
+            f"{res.duration_seconds:.2f}",
+        )
+    console.print(table)
+    console.print(
+        f"[bold]Pass Rate:[/bold] {summary.passed_cases}/{summary.total_cases} "
+        f"({summary.pass_rate * 100:.1f}%) | "
+        f"[bold]Avg Blast F1:[/bold] {summary.avg_blast_radius_f1:.3f} | "
+        f"[bold]Tokens:[/bold] {summary.total_tokens} | "
+        f"[bold]Total Time:[/bold] {summary.total_duration_seconds:.2f}s | "
+        f"[bold]Est. Cost:[/bold] ${summary.total_cost_usd:.6f}"
+    )
+
+
+@app.command()
+def benchmark(
+    case: list[str] | None = typer.Option(
+        None, "--case", help="Benchmark case ID(s) to run (repeatable)."
+    ),
+    suite: Path | None = typer.Option(
+        None, "--suite", help="Optional path to custom benchmark JSON suite."
+    ),
+    provider: str | None = typer.Option(
+        None, "--provider", help="Override LLM provider (gemini, openai, or local)."
+    ),
+    model: str | None = typer.Option(None, "--model", help="Override model name."),
+    simulate: bool = typer.Option(
+        False,
+        "--simulate",
+        help="Run with deterministic offline oracle rules/patches (verifies AST, healing, and pytest without LLM calls).",
+    ),
+    output: Path | None = typer.Option(
+        None,
+        "--output",
+        help="Save JSON + Markdown scorecard reports to this path (e.g. .patchpilot/benchmark.json).",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Print scorecard JSON."),
+) -> None:
+    """Run standardized migration benchmarks and report pass rate, accuracy, latency, and token cost."""
+    cwd = Path.cwd()
+    _load_dotenv_if_present(cwd)
+    cfg = _load_project_config(cwd)
+    if provider and provider.strip():
+        cfg = cfg.model_copy(update={"llm_provider": provider.strip().lower()})
+    if model and model.strip():
+        cfg = cfg.model_copy(update={"model_name": model.strip()})
+
+    custom_cases = None
+    if suite is not None:
+        if not suite.is_file():
+            console.print(f"[red]Benchmark suite file not found:[/red] {suite}")
+            raise typer.Exit(code=1)
+        custom_cases = load_custom_benchmark_cases(suite)
+
+    try:
+        summary = run_benchmark_suite(
+            cases=custom_cases,
+            case_ids=case,
+            config=cfg,
+            simulate=simulate,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Benchmark configuration error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if output is not None:
+        json_file, md_file = save_benchmark_report(summary, output)
+        if not json_output:
+            console.print(f"[dim]Saved benchmark report: {json_file} and {md_file}[/dim]")
+
+    if json_output:
+        typer.echo(summary.model_dump_json(indent=2))
+    else:
+        _render_benchmark_summary(summary)
+
+    if summary.passed_cases != summary.total_cases:
+        raise typer.Exit(code=1)
 
 
 @app.command()

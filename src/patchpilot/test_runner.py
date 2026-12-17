@@ -65,8 +65,10 @@ def _build_command(
     sandbox_mode: str,
     root: Path,
     sandbox_image: str = DEFAULT_SANDBOX_IMAGE,
+    python_executable: str | None = None,
 ) -> list[str]:
     """Build the argv list for local or Docker test execution."""
+    active_python = python_executable or sys.executable
     if test_command and test_command.strip():
         parts = shlex.split(test_command.strip())
     else:
@@ -76,11 +78,13 @@ def _build_command(
         elif sandbox_mode == "docker":
             parts = ["python", "-m", "pytest"]
         else:
-            parts = [sys.executable, "-m", "pytest"]
+            parts = [active_python, "-m", "pytest"]
 
     if sandbox_mode == "local" and parts:
         if parts[0] == "pytest":
-            parts = [sys.executable, "-m", "pytest", *parts[1:]]
+            parts = [active_python, "-m", "pytest", *parts[1:]]
+        elif python_executable and parts[0] in {"python", "python3"}:
+            parts = [python_executable, *parts[1:]]
         elif parts[0] == "npm" and os.name == "nt":
             resolved_npm = shutil.which("npm.cmd") or shutil.which("npm")
             if resolved_npm:
@@ -149,6 +153,7 @@ def run_tests(
     sandbox_mode: str = "local",
     timeout: int = 60,
     sandbox_image: str = DEFAULT_SANDBOX_IMAGE,
+    python_executable: str | None = None,
 ) -> TestResult:
     """Execute the target repository's test suite and return a structured `TestResult`.
 
@@ -158,6 +163,7 @@ def run_tests(
         sandbox_mode: `"local"` (default subprocess) or `"docker"` (`--network none`).
         timeout: Maximum seconds allowed before aborting the test command.
         sandbox_image: Docker image used when `sandbox_mode == "docker"`.
+        python_executable: Optional Python binary (e.g. from an isolated temp venv).
     """
     root = Path(repo_path).resolve()
     if not root.exists():
@@ -166,8 +172,20 @@ def run_tests(
         raise ValueError(f"Unsupported sandbox_mode: {sandbox_mode!r}")
 
     resolved_image = (sandbox_image or DEFAULT_SANDBOX_IMAGE).strip() or DEFAULT_SANDBOX_IMAGE
-    argv = _build_command(test_command, sandbox_mode, root, sandbox_image=resolved_image)
+    argv = _build_command(
+        test_command,
+        sandbox_mode,
+        root,
+        sandbox_image=resolved_image,
+        python_executable=python_executable,
+    )
     logger.info("[Stage 4: Verifier] Running tests: %s", " ".join(argv))
+
+    run_env: dict[str, str] | None = None
+    if python_executable and sandbox_mode == "local":
+        run_env = os.environ.copy()
+        bin_dir = str(Path(python_executable).resolve().parent)
+        run_env["PATH"] = bin_dir + os.pathsep + run_env.get("PATH", "")
 
     try:
         completed = subprocess.run(
@@ -176,6 +194,7 @@ def run_tests(
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=run_env,
         )
     except subprocess.TimeoutExpired as exc:
         stdout = exc.stdout or ""
@@ -264,6 +283,7 @@ def run_and_heal(
     sandbox_mode: str = "local",
     timeout: int = 60,
     sandbox_image: str = DEFAULT_SANDBOX_IMAGE,
+    python_executable: str | None = None,
 ) -> tuple[TestResult, list[PatchResult]]:
     """Run tests and iteratively heal Knowledge Graph failures up to `max_retries`.
 
@@ -281,6 +301,7 @@ def run_and_heal(
         sandbox_mode=sandbox_mode,
         timeout=timeout,
         sandbox_image=sandbox_image,
+        python_executable=python_executable,
     )
     if last_result.passed:
         return last_result, applied_patches
@@ -345,6 +366,7 @@ def run_and_heal(
             sandbox_mode=sandbox_mode,
             timeout=timeout,
             sandbox_image=sandbox_image,
+            python_executable=python_executable,
         )
         if last_result.passed:
             return last_result, applied_patches

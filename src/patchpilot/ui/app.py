@@ -87,11 +87,20 @@ def _render_impact(impact: Any) -> None:
         )
 
 
-def _run_pipeline(repo_path: str, changelog: str) -> None:
+def _run_pipeline(
+    repo_path: str,
+    changelog: str,
+    *,
+    update_manifests: bool = True,
+) -> None:
     """Run extraction, impact analysis, and patch generation through backend APIs."""
     from patchpilot.code_editor import patch_file
     from patchpilot.code_graph import analyze_impact
     from patchpilot.config import load_config
+    from patchpilot.dependency_scanner import (
+        discover_dependency_changelog,
+        generate_manifest_patches,
+    )
     from patchpilot.repo_resolver import (
         cleanup_temp_dir,
         clone_remote_repo,
@@ -107,8 +116,6 @@ def _run_pipeline(repo_path: str, changelog: str) -> None:
     cleaned_repo = repo_path.strip()
     if not cleaned_repo:
         raise ValueError("Enter a repository folder path or Git URL.")
-    if not changelog.strip():
-        raise ValueError("Enter a changelog URL, file path, or changelog text.")
 
     if is_remote_repo_url(cleaned_repo):
         with st.status(f"Cloning {cleaned_repo}...", expanded=True) as status:
@@ -116,19 +123,46 @@ def _run_pipeline(repo_path: str, changelog: str) -> None:
             st.session_state["patchpilot_temp_dir"] = str(root.parent)
             status.update(label="Repository cloned.", state="complete")
         profile = detect_project_profile(root)
-        changelog_input = changelog.strip()
-        if (
-            not changelog_input.startswith(("http://", "https://"))
-            and not Path(changelog_input).is_file()
-            and (root / changelog_input).is_file()
-        ):
-            changelog_input = str(root / changelog_input)
     else:
         root = Path(cleaned_repo).expanduser().resolve()
         if not root.is_dir():
             raise ValueError(f"Repository folder does not exist: {root}")
         profile = detect_project_profile(root)
-        changelog_input = changelog.strip()
+
+    dependency_report = None
+    changelog_input = changelog.strip()
+    if not changelog_input:
+        with st.status(
+            "Scanning dependency manifests and upstream release notes...",
+            expanded=True,
+        ) as status:
+            dependency_report = discover_dependency_changelog(root)
+            status.update(
+                label=f"Scanned {len(dependency_report.advisories)} dependency(ies).",
+                state="complete",
+            )
+        changelog_input = dependency_report.synthetic_changelog.strip()
+        if not changelog_input:
+            st.session_state["patchpilot_run"] = {
+                "repo_path": str(root),
+                "rules": [],
+                "impact": None,
+                "patches": [],
+                "config": load_config(root),
+                "profile": profile,
+                "dependency_report": dependency_report,
+            }
+            st.info(
+                "No outdated dependencies with upstream release notes were detected."
+            )
+            return
+    elif (
+        is_remote_repo_url(cleaned_repo)
+        and not changelog_input.startswith(("http://", "https://"))
+        and not Path(changelog_input).is_file()
+        and (root / changelog_input).is_file()
+    ):
+        changelog_input = str(root / changelog_input)
 
     config = load_config(root)
     with st.status("Extracting migration rules...", expanded=True) as status:
@@ -153,6 +187,14 @@ def _run_pipeline(repo_path: str, changelog: str) -> None:
             patches.append(
                 patch_file(str(root / relative_path), rules, config=config)
             )
+        if dependency_report is not None and update_manifests:
+            manifest_patches = generate_manifest_patches(
+                root, dependency_report.advisories
+            )
+            for mp in manifest_patches:
+                patches.append(
+                    mp.model_copy(update={"file_path": str(root / mp.file_path)})
+                )
         status.update(label=f"Prepared {len(patches)} patch preview(s).", state="complete")
 
     st.session_state["patchpilot_run"] = {
@@ -162,12 +204,14 @@ def _run_pipeline(repo_path: str, changelog: str) -> None:
         "patches": patches,
         "config": config,
         "profile": profile,
+        "dependency_report": dependency_report,
     }
 
 
-def _apply_and_verify(run: dict[str, Any]) -> None:
+def _apply_and_verify(run: dict[str, Any], *, install_deps: bool = False) -> None:
     """Apply approved previews, run the healing stage, and restore on failure."""
     from patchpilot.code_editor import apply_patch, patch_file, restore_files, snapshot_files
+    from patchpilot.env_manager import isolated_test_env
     from patchpilot.test_runner import run_and_heal
 
     root = Path(run["repo_path"])
@@ -188,16 +232,21 @@ def _apply_and_verify(run: dict[str, Any]) -> None:
             )
 
         with st.status("Running tests and healing connected failures...", expanded=True) as status:
-            result, healed = run_and_heal(
-                repo_path=str(root),
-                impact=run["impact"],
-                rules=run["rules"],
-                patch_fn=patch_with_project_config,
-                test_command=run["config"].test_command or None,
-                max_retries=run["config"].max_retries,
-                sandbox_mode=run["config"].sandbox_mode,
-                sandbox_image=run["config"].sandbox_image,
-            )
+            with isolated_test_env(
+                root,
+                enabled=install_deps and run["config"].sandbox_mode == "local",
+            ) as env_setup:
+                result, healed = run_and_heal(
+                    repo_path=str(root),
+                    impact=run["impact"],
+                    rules=run["rules"],
+                    patch_fn=patch_with_project_config,
+                    test_command=run["config"].test_command or None,
+                    max_retries=run["config"].max_retries,
+                    sandbox_mode=run["config"].sandbox_mode,
+                    sandbox_image=run["config"].sandbox_image,
+                    python_executable=env_setup.python_executable,
+                )
             status.update(
                 label=("Tests passed." if result.passed else "Tests failed; restoring previewed files."),
                 state="complete" if result.passed else "error",
@@ -302,9 +351,13 @@ def main() -> None:
             help="Enter a local repository path or remote Git URL (e.g. https://github.com/org/repo).",
         )
         changelog = st.text_area(
-            "Changelog URL, file path, or text",
+            "Changelog URL, file path, or text (optional)",
             height=180,
-            placeholder="https://example.com/releases or paste release notes...",
+            placeholder="Leave blank to auto-scan requirements.txt / pyproject.toml / package.json, or paste release notes...",
+        )
+        update_manifests = st.checkbox(
+            "Update dependency manifests (requirements.txt / pyproject.toml / package.json) during auto-discovery",
+            value=True,
         )
         submitted = st.form_submit_button("Run PatchPilot", type="primary")
 
@@ -313,32 +366,57 @@ def main() -> None:
         st.session_state.pop("patchpilot_verified", None)
         st.session_state.pop("patchpilot_pr_url", None)
         try:
-            _run_pipeline(repo_path, changelog)
+            _run_pipeline(repo_path, changelog, update_manifests=update_manifests)
         except Exception as exc:
             st.error(str(exc))
 
     run = st.session_state.get("patchpilot_run")
     if run:
         st.header("Migration review")
-        st.subheader("Extracted rules")
-        st.dataframe(
-            [rule.model_dump() for rule in run["rules"]],
-            use_container_width=True,
-            hide_index=True,
-        )
-        st.subheader("Impact")
-        _render_impact(run["impact"])
-        st.subheader("Proposed changes")
-        if run["patches"]:
-            _render_results(run["patches"])
-            st.warning("Applying these previews writes files in the selected repository.")
-            if st.button("Apply patches and run tests", type="primary"):
-                try:
-                    _apply_and_verify(run)
-                except Exception as exc:
-                    st.error(f"Migration could not be completed: {exc}")
-        else:
-            st.info("No direct or downstream Python files were identified for patching.")
+        dep_report = run.get("dependency_report")
+        if dep_report and dep_report.advisories:
+            st.subheader("Dependency intelligence (Stage 0)")
+            st.dataframe(
+                [
+                    {
+                        "Package": adv.package,
+                        "Ecosystem": adv.ecosystem,
+                        "Declared": adv.current_spec or adv.current_version or "unpinned",
+                        "Latest": adv.latest_version or "?",
+                        "Update": adv.update_type,
+                        "Used in Repo": adv.is_imported,
+                        "Changelog": adv.changelog_url or "",
+                    }
+                    for adv in dep_report.advisories
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+        if run["rules"]:
+            st.subheader("Extracted rules")
+            st.dataframe(
+                [rule.model_dump() for rule in run["rules"]],
+                use_container_width=True,
+                hide_index=True,
+            )
+        if run["impact"] is not None:
+            st.subheader("Impact")
+            _render_impact(run["impact"])
+            st.subheader("Proposed changes")
+            if run["patches"]:
+                _render_results(run["patches"])
+                install_deps = st.checkbox(
+                    "Install repo dependencies in an isolated temporary environment before running tests",
+                    value=False,
+                )
+                st.warning("Applying these previews writes files in the selected repository.")
+                if st.button("Apply patches and run tests", type="primary"):
+                    try:
+                        _apply_and_verify(run, install_deps=install_deps)
+                    except Exception as exc:
+                        st.error(f"Migration could not be completed: {exc}")
+            else:
+                st.info("No direct or downstream Python files were identified for patching.")
 
     verified = st.session_state.get("patchpilot_verified")
     if verified:
