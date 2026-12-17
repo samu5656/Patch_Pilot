@@ -22,6 +22,10 @@ def test_analyze_impact_on_sample_repo() -> None:
     assert ("payment.py", "fake_sdk.py") in report.graph_edges
     assert report.symbol_locations["payment.py"] == [10]
 
+    sig_report = analyze_impact(str(SAMPLE_REPO), target_symbols=["charge_card(amount)"])
+    assert sig_report.direct_files == ["payment.py"]
+    assert sig_report.downstream_files == ["checkout.py"]
+
 
 def test_ignores_excluded_directories(tmp_path: Path) -> None:
     (tmp_path / "app.py").write_text("print('clean')\n", encoding="utf-8")

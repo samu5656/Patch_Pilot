@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import logging
 import posixpath
+import re
 from pathlib import Path
 
 import networkx as nx
@@ -403,13 +404,17 @@ def build_dependency_graph(
 
 
 def _expand_target_symbols(target_symbols: list[str]) -> set[str]:
-    """Normalize target symbols and strip HTTP method prefixes like `POST /v1/charges`."""
+    """Normalize target symbols, stripping call parentheses or HTTP method prefixes."""
     expanded: set[str] = set()
     for raw in target_symbols:
         cleaned = raw.strip()
         if not cleaned:
             continue
         expanded.add(cleaned)
+        # Strip trailing argument signatures such as `charge_card(amount)` -> `charge_card`.
+        no_parens = re.sub(r"\([^)]*\)\s*$", "", cleaned).strip()
+        if no_parens:
+            expanded.add(no_parens)
         upper = cleaned.upper()
         for prefix in _HTTP_METHOD_PREFIXES:
             if upper.startswith(prefix):
