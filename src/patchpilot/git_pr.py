@@ -187,24 +187,40 @@ def open_pull_request(
     resolved_base = base_branch or _detect_base_branch(root)
     _run_git(root, ["push", "-u", "origin", branch_name])
 
+    from patchpilot.config import _is_placeholder_secret
+
     token = os.getenv("GITHUB_TOKEN", "").strip()
-    if token:
+    if token and not _is_placeholder_secret(token):
         slug = parse_github_repo_slug(remote_url)
         if not slug:
             raise GitPRError(
                 f"Could not parse GitHub owner/repo from remote URL: {remote_url}"
             )
-        from github import Auth, Github
+        from github import Auth, Github, GithubException
 
         client = Github(auth=Auth.Token(token))
         repo = client.get_repo(slug)
-        pr = repo.create_pull(
-            title=title,
-            body=body,
-            head=branch_name,
-            base=resolved_base,
-        )
-        return pr.html_url
+        try:
+            pr = repo.create_pull(
+                title=title,
+                body=body,
+                head=branch_name,
+                base=resolved_base,
+            )
+            return pr.html_url
+        except GithubException as exc:
+            if exc.status == 422 and "already exists" in str(exc).lower():
+                owner = slug.split("/", maxsplit=1)[0]
+                existing = list(
+                    repo.get_pulls(
+                        state="open",
+                        head=f"{owner}:{branch_name}",
+                        base=resolved_base,
+                    )
+                )
+                if existing:
+                    return existing[0].html_url
+            raise
 
     if shutil.which("gh"):
         completed = subprocess.run(
@@ -226,9 +242,17 @@ def open_pull_request(
             text=True,
         )
         if completed.returncode != 0:
-            raise GitPRError(
-                f"gh pr create failed: {completed.stderr.strip() or completed.stdout.strip()}"
-            )
+            err_msg = completed.stderr.strip() or completed.stdout.strip()
+            if "already exists" in err_msg.lower():
+                view = subprocess.run(
+                    ["gh", "pr", "view", branch_name, "--json", "url", "-q", ".url"],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                )
+                if view.returncode == 0 and view.stdout.strip():
+                    return view.stdout.strip()
+            raise GitPRError(f"gh pr create failed: {err_msg}")
         return completed.stdout.strip()
 
     raise GitPRError(

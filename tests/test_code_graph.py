@@ -239,3 +239,139 @@ def test_detects_http_endpoint_strings_in_python_and_ts(tmp_path: Path) -> None:
     assert report.direct_files == ["payment_client.py"]
     assert report.downstream_files == ["checkout.py", "invoice.py"]
     assert report.symbol_locations["payment_client.py"] == [2]
+
+
+def test_resolves_dynamic_imports_from_variables_fstrings_dicts_loops_and_argparse(
+    tmp_path: Path,
+) -> None:
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "gateway.py").write_text("def pay(x):\n    return charge_card(x)\n", encoding="utf-8")
+    (tmp_path / "billing.py").write_text("def bill(x):\n    return charge_card(x)\n", encoding="utf-8")
+
+    (tmp_path / "var_loader.py").write_text(
+        "import importlib\n"
+        'base = "pkg"\n'
+        'mod = f"{base}.gateway"\n'
+        "m = importlib.import_module(mod)\n"
+        'attr = "charge_card"\n'
+        "fn = getattr(m, attr)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "dict_loop_loader.py").write_text(
+        "import importlib\n"
+        'HANDLERS = {"g": "pkg.gateway", "b": "billing"}\n'
+        "def load(key: str):\n"
+        "    return importlib.import_module(HANDLERS[key])\n"
+        'for target in ("pkg.gateway", "billing"):\n'
+        "    importlib.import_module(target)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "cli_loader.py").write_text(
+        "import argparse\n"
+        "import importlib\n"
+        "parser = argparse.ArgumentParser()\n"
+        'parser.add_argument("--module-name", choices=["pkg.gateway", "billing"])\n'
+        "args = parser.parse_args()\n"
+        "importlib.import_module(args.module_name)\n",
+        encoding="utf-8",
+    )
+
+    report = analyze_impact(str(tmp_path), target_symbols=["charge_card"])
+
+    assert report.warnings == []
+    assert ("var_loader.py", "pkg/gateway.py") in report.graph_edges
+    assert ("dict_loop_loader.py", "pkg/gateway.py") in report.graph_edges
+    assert ("dict_loop_loader.py", "billing.py") in report.graph_edges
+    assert ("cli_loader.py", "pkg/gateway.py") in report.graph_edges
+    assert ("cli_loader.py", "billing.py") in report.graph_edges
+    assert "var_loader.py" in report.direct_files
+    assert "dict_loop_loader.py" in report.downstream_files
+    assert "cli_loader.py" in report.downstream_files
+
+
+def test_resolves_js_const_dynamic_require(tmp_path: Path) -> None:
+    (tmp_path / "payment.ts").write_text(
+        "export function pay(x: number) { return chargeCard(x); }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "runner.js").write_text(
+        'const target = "./payment";\n'
+        "const mod = require(target);\n"
+        "module.exports = () => mod.pay(1);\n",
+        encoding="utf-8",
+    )
+
+    report = analyze_impact(str(tmp_path), target_symbols=["chargeCard"])
+
+    assert report.warnings == []
+    assert ("runner.js", "payment.ts") in report.graph_edges
+    assert report.direct_files == ["payment.ts"]
+    assert report.downstream_files == ["runner.js"]
+
+
+def test_resolves_cross_file_callers_subclasses_and_suppresses_getattr_noise(
+    tmp_path: Path,
+) -> None:
+    alerts_dir = tmp_path / "alerts"
+    alerts_dir.mkdir()
+    (alerts_dir / "__init__.py").write_text("", encoding="utf-8")
+    (alerts_dir / "ssh_alert.py").write_text(
+        "class AlertSsh:\n"
+        "    def run(self):\n"
+        "        return charge_card(10)\n",
+        encoding="utf-8",
+    )
+
+    # Base test case and helper loader take module/class names as parameters/class attrs.
+    (tmp_path / "alert_test_case.py").write_text(
+        "import importlib\n"
+        "class AlertTestCase:\n"
+        "    alert_filename = ''\n"
+        "    alert_classname = ''\n"
+        "    def run_test(self):\n"
+        '        mod = importlib.import_module(self.alert_filename.replace(".py", ""))\n'
+        "        cls = getattr(mod, self.alert_classname)\n"
+        "        return cls()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_ssh.py").write_text(
+        "from alert_test_case import AlertTestCase\n"
+        "class TestSshAlert(AlertTestCase):\n"
+        '    alert_filename = "alerts.ssh_alert"\n'
+        '    alert_classname = "AlertSsh"\n',
+        encoding="utf-8",
+    )
+
+    # Cross-file helper function called with literal module & class strings.
+    (tmp_path / "plugin_loader.py").write_text(
+        "def load_alert(alert_module_name, alert_classname):\n"
+        "    mod = __import__(alert_module_name)\n"
+        "    return getattr(mod, alert_classname)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "dispatcher.py").write_text(
+        "from plugin_loader import load_alert\n"
+        "def dispatch():\n"
+        '    return load_alert("alerts.ssh_alert", "AlertSsh")\n',
+        encoding="utf-8",
+    )
+
+    # Generic runtime getattr reflection should NOT pollute `warnings`.
+    (tmp_path / "generic_reflect.py").write_text(
+        "def pick_attr(obj, field_name):\n"
+        "    return getattr(obj, field_name)\n",
+        encoding="utf-8",
+    )
+
+    report = analyze_impact(str(tmp_path), target_symbols=["charge_card"])
+
+    assert report.warnings == []
+    assert ("alert_test_case.py", "alerts/ssh_alert.py") in report.graph_edges
+    assert ("plugin_loader.py", "alerts/ssh_alert.py") in report.graph_edges
+    assert "alerts/ssh_alert.py" in report.direct_files
+    assert "alert_test_case.py" in report.downstream_files
+    assert "plugin_loader.py" in report.downstream_files
+    assert "dispatcher.py" in report.downstream_files
+    assert "test_ssh.py" in report.test_files

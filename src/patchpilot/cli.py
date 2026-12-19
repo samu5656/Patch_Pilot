@@ -167,7 +167,7 @@ def _normalize_repo_rel(file_path: str, root: Path) -> str:
     path = Path(file_path)
     if path.is_absolute():
         try:
-            return path.resolve().relative_to(root).as_posix()
+            return path.resolve().relative_to(root.resolve()).as_posix()
         except ValueError:
             return path.as_posix()
     return path.as_posix()
@@ -1110,7 +1110,20 @@ def ui() -> None:
         raise typer.Exit(code=1)
 
     completed = subprocess.run(
-        [sys.executable, "-m", "streamlit", "run", str(ui_app)],
+        [
+            sys.executable,
+            "-m",
+            "streamlit",
+            "run",
+            str(ui_app),
+            "--client.toolbarMode=minimal",
+            "--theme.base=light",
+            "--theme.primaryColor=#465c32",
+            "--theme.backgroundColor=#f6f5ef",
+            "--theme.secondaryBackgroundColor=#ffffff",
+            "--theme.textColor=#1f241d",
+            "--theme.borderColor=#dfe3d8",
+        ],
     )
     if completed.returncode != 0:
         raise typer.Exit(code=completed.returncode)

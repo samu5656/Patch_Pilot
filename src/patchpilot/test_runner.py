@@ -115,17 +115,18 @@ def _normalize_trace_path(raw_path: str, root: Path) -> str | None:
     if not cleaned:
         return None
 
+    resolved_root = root.resolve()
     candidate = Path(cleaned)
     if candidate.is_absolute():
         try:
-            rel = candidate.resolve().relative_to(root)
-            return rel.as_posix() if (root / rel).is_file() else None
+            rel = candidate.resolve().relative_to(resolved_root)
+            return rel.as_posix() if (resolved_root / rel).is_file() else None
         except ValueError:
             return None
 
-    rel_candidate = (root / cleaned).resolve()
+    rel_candidate = (resolved_root / cleaned).resolve()
     try:
-        rel = rel_candidate.relative_to(root)
+        rel = rel_candidate.relative_to(resolved_root)
     except ValueError:
         return None
     return rel.as_posix() if rel_candidate.is_file() else None

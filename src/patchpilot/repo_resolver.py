@@ -147,6 +147,27 @@ def detect_project_profile(repo_path: str | Path) -> ProjectProfile:
     )
 
 
+_TRANSIENT_CLONE_MARKERS = (
+    "rpc failed",
+    "early eof",
+    "unexpected disconnect",
+    "invalid index-pack",
+    "schannel",
+    "http/2",
+    "curl 56",
+    "curl 18",
+    "connection reset",
+    "timed out",
+    "tls",
+)
+
+
+def _is_transient_clone_error(error_text: str) -> bool:
+    """Return True if git clone output indicates a transient network/TLS drop."""
+    lowered = error_text.lower()
+    return any(marker in lowered for marker in _TRANSIENT_CLONE_MARKERS)
+
+
 def clone_remote_repo(
     repo_url: str,
     *,
@@ -159,21 +180,43 @@ def clone_remote_repo(
             prefix="patchpilot_repo_",
             dir=str(dest_parent) if dest_parent is not None else None,
         )
-    )
+    ).resolve()
     clone_dir = temp_root / "repo"
-    cmd = ["git", "clone"]
-    if depth is not None and depth > 0:
-        cmd.extend(["--depth", str(depth)])
-    cmd.extend([repo_url.strip(), str(clone_dir)])
+    cleaned_url = repo_url.strip()
 
     logger.info("[Repo Resolver] Cloning %s into %s", repo_url, clone_dir)
-    completed = subprocess.run(cmd, capture_output=True, text=True)
-    if completed.returncode != 0:
-        cleanup_temp_dir(temp_root)
-        err = completed.stderr.strip() or completed.stdout.strip()
-        raise RepoResolutionError(f"Failed to clone {repo_url!r}: {err}")
+    last_err = ""
+    for attempt in range(3):
+        if clone_dir.exists():
+            cleanup_temp_dir(clone_dir)
 
-    return clone_dir
+        cmd = ["git", "-c", "http.postBuffer=524288000"]
+        if attempt > 0:
+            # Fall back to HTTP/1.1 + shallow single-branch after Windows schannel/pack drops.
+            cmd.extend(["-c", "http.version=HTTP/1.1"])
+        cmd.append("clone")
+
+        effective_depth = depth if (depth is not None and depth > 0) else (1 if attempt > 0 else None)
+        if effective_depth is not None:
+            cmd.extend(["--depth", str(effective_depth), "--single-branch"])
+        cmd.extend([cleaned_url, str(clone_dir)])
+
+        completed = subprocess.run(cmd, capture_output=True, text=True)
+        if completed.returncode == 0:
+            return clone_dir
+
+        last_err = (completed.stderr or completed.stdout or "").strip()
+        if not _is_transient_clone_error(last_err):
+            break
+        logger.warning(
+            "[Repo Resolver] Transient git clone failure (attempt %d/3) for %s: %s",
+            attempt + 1,
+            repo_url,
+            last_err,
+        )
+
+    cleanup_temp_dir(temp_root)
+    raise RepoResolutionError(f"Failed to clone {repo_url!r}: {last_err}")
 
 
 @contextmanager

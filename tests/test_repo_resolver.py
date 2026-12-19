@@ -200,3 +200,40 @@ def test_cli_scan_and_migrate_accept_remote_repo_url(
 
     # cleanup_temp_dir is safe on missing paths too.
     cleanup_temp_dir(tmp_path / "nonexistent")
+
+
+def test_clone_remote_repo_retries_transient_schannel_eof_with_http1_shallow(
+    tmp_path: Path, monkeypatch
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_subprocess_run(cmd: list[str], capture_output: bool, text: bool):
+        calls.append(cmd)
+        clone_dir = Path(cmd[-1])
+        if len(calls) == 1:
+            clone_dir.mkdir(parents=True, exist_ok=True)
+            (clone_dir / "partial.tmp").write_text("x", encoding="utf-8")
+            return type(
+                "Completed",
+                (),
+                {
+                    "returncode": 128,
+                    "stdout": "",
+                    "stderr": "error: RPC failed; curl 56 schannel: server closed abruptly\nfatal: early EOF",
+                },
+            )()
+        clone_dir.mkdir(parents=True, exist_ok=True)
+        (clone_dir / "README.md").write_text("ok\n", encoding="utf-8")
+        return type("Completed", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr("patchpilot.repo_resolver.subprocess.run", fake_subprocess_run)
+
+    cloned = clone_remote_repo("https://github.com/mozilla/MozDef", dest_parent=tmp_path)
+    assert cloned.is_dir()
+    assert cloned == cloned.resolve()
+    assert (cloned / "README.md").is_file()
+    assert len(calls) == 2
+    assert "http.version=HTTP/1.1" in calls[1]
+    assert "--depth" in calls[1]
+    assert "--single-branch" in calls[1]
+    cleanup_temp_dir(cloned.parent)

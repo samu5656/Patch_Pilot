@@ -14,6 +14,7 @@ import importlib.util
 import logging
 import posixpath
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import networkx as nx
@@ -121,12 +122,77 @@ def _extract_python_attr_chain(node: ast.AST) -> list[str]:
     return []
 
 
+@dataclass
+class _FunctionMeta:
+    """Signature and default string values for one Python function or method."""
+
+    name: str
+    class_name: str | None
+    params: list[str]
+    defaults: dict[str, list[str]] = field(default_factory=dict)
+    is_method: bool = False
+    is_staticmethod: bool = False
+
+
+@dataclass
+class _ClassMeta:
+    """Class hierarchy and static class/instance attribute string bindings."""
+
+    name: str
+    bases: list[str] = field(default_factory=list)
+    attrs: dict[str, set[str]] = field(default_factory=dict)
+    param_links: list[tuple[str, str, str]] = field(default_factory=list)  # (attr, method, param)
+
+
+@dataclass
+class _CallSiteMeta:
+    """Call site with statically resolved positional and keyword string arguments."""
+
+    callee_names: set[str]
+    pos_args: list[list[str]] = field(default_factory=list)
+    kw_args: dict[str, list[str]] = field(default_factory=dict)
+
+
+@dataclass
+class _DeferredDynamicOp:
+    """Dynamic import or getattr deferred for repo-wide Pass 2 resolution."""
+
+    kind: str  # "import" | "relative_import" | "getattr"
+    lineno: int
+    expr_text: str
+    lookup_keys: list[str]
+    scope_class: str | None
+    scope_func: str | None
+    prefix: str = ""
+    suffix: str = ""
+    replace_args: tuple[str, str] | None = None
+    package_candidates: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _PythonModuleMeta:
+    """Pass 1 metadata extracted from one Python source file for cross-file resolution."""
+
+    rel_path: str
+    functions: list[_FunctionMeta] = field(default_factory=list)
+    classes: list[_ClassMeta] = field(default_factory=list)
+    call_sites: list[_CallSiteMeta] = field(default_factory=list)
+    deferred_ops: list[_DeferredDynamicOp] = field(default_factory=list)
+
+
 class _PythonModuleVisitor(ast.NodeVisitor):
     """Collects Python imports, aliases, calls, dynamic imports/getattr, and route strings."""
 
     def __init__(self, rel_path: Path) -> None:
         self.rel_path = rel_path
         self.symbol_aliases: dict[str, str] = {}
+        self.string_bindings: dict[str, set[str]] = {}
+        self.collection_bindings: dict[str, dict[str, str] | list[str]] = {}
+        self.argparse_choices: dict[str, set[str]] = {}
+        self._class_stack: list[str] = []
+        self._func_stack: list[str] = []
+        self._classes_by_name: dict[str, _ClassMeta] = {}
+        self.meta = _PythonModuleMeta(rel_path=rel_path.as_posix())
         self.facts = ParsedFileFacts(rel_path=rel_path.as_posix())
 
     def visit_Import(self, node: ast.Import) -> None:
@@ -183,40 +249,456 @@ class _PythonModuleVisitor(ast.NodeVisitor):
             f"{target_text!r} cannot be resolved statically; review this usage manually."
         )
 
+    @staticmethod
+    def _target_key(target: ast.AST) -> str | None:
+        if isinstance(target, ast.Name):
+            return target.id
+        if isinstance(target, ast.Attribute):
+            chain = _extract_python_attr_chain(target)
+            return ".".join(chain) if chain else None
+        return None
+
+    def _resolve_string_candidates(self, node: ast.AST | None) -> list[str]:
+        """Resolve constant strings, local variable bindings, f-strings, and bounded collections."""
+        if node is None:
+            return []
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return [node.value]
+        if isinstance(node, ast.Name):
+            return sorted(self.string_bindings.get(node.id, set()))
+        if isinstance(node, ast.Attribute):
+            chain = _extract_python_attr_chain(node)
+            if chain:
+                full_key = ".".join(chain)
+                if full_key in self.string_bindings:
+                    return sorted(self.string_bindings[full_key])
+                # Defer `self.<attr>` to Pass 2 so subclass overrides across files are merged.
+                if chain[0] != "self" and chain[-1] in self.argparse_choices:
+                    return sorted(self.argparse_choices[chain[-1]])
+            return []
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            method = node.func.attr
+            base_vals = self._resolve_string_candidates(node.func.value)
+            if not base_vals:
+                return []
+            if method == "strip" and not node.args:
+                return sorted({v.strip() for v in base_vals})
+            if method == "replace" and len(node.args) >= 2:
+                old_vals = self._resolve_string_candidates(node.args[0])
+                new_vals = self._resolve_string_candidates(node.args[1])
+                if len(old_vals) == 1 and len(new_vals) == 1:
+                    return sorted({v.replace(old_vals[0], new_vals[0]) for v in base_vals})
+            if method == "format" and node.args:
+                arg_lists = [self._resolve_string_candidates(a) for a in node.args]
+                if all(arg_lists):
+                    formatted: set[str] = set()
+                    for tmpl in base_vals[:4]:
+                        combos = [[]]
+                        for opts in arg_lists:
+                            combos = [[*c, o] for c in combos[:8] for o in opts[:8]]
+                        for combo in combos[:16]:
+                            try:
+                                formatted.add(tmpl.format(*combo))
+                            except (IndexError, KeyError, ValueError):
+                                pass
+                    return sorted(formatted)
+            return []
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = self._resolve_string_candidates(node.left)
+            right = self._resolve_string_candidates(node.right)
+            if not left or not right:
+                return []
+            combined = [f"{a}{b}" for a in left[:8] for b in right[:8]]
+            return sorted(set(combined))
+        if isinstance(node, ast.JoinedStr):
+            parts_options: list[list[str]] = []
+            for part in node.values:
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    parts_options.append([part.value])
+                elif isinstance(part, ast.FormattedValue):
+                    opts = self._resolve_string_candidates(part.value)
+                    if not opts:
+                        return []
+                    parts_options.append(opts[:8])
+                else:
+                    return []
+            results = [""]
+            for opts in parts_options:
+                results = [prefix + opt for prefix in results[:8] for opt in opts]
+            return sorted(set(results))
+        if isinstance(node, ast.Subscript):
+            coll_key = self._target_key(node.value)
+            coll = self.collection_bindings.get(coll_key) if coll_key else None
+            if coll is None:
+                return []
+            if isinstance(coll, dict):
+                if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+                    exact = coll.get(node.slice.value)
+                    return [exact] if exact is not None else []
+                return sorted(set(coll.values()))
+            if isinstance(coll, list):
+                if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
+                    idx = node.slice.value
+                    if -len(coll) <= idx < len(coll):
+                        return [coll[idx]]
+                    return []
+                return sorted(set(coll))
+        return []
+
+    def _decompose_deferred_expr(
+        self, node: ast.AST | None
+    ) -> tuple[list[str], str, str, tuple[str, str] | None] | None:
+        """Extract `(lookup_keys, prefix, suffix, replace_args)` for cross-file resolution."""
+        if node is None:
+            return None
+        if isinstance(node, ast.Name):
+            return ([node.id], "", "", None)
+        if isinstance(node, ast.Attribute):
+            chain = _extract_python_attr_chain(node)
+            if chain:
+                keys = [".".join(chain), chain[-1]]
+                return (list(dict.fromkeys(keys)), "", "", None)
+            return None
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "replace" and len(node.args) >= 2:
+                old_vals = self._resolve_string_candidates(node.args[0])
+                new_vals = self._resolve_string_candidates(node.args[1])
+                inner = self._decompose_deferred_expr(node.func.value)
+                if inner and len(old_vals) == 1 and len(new_vals) == 1:
+                    keys, pre, suf, _ = inner
+                    return (keys, pre, suf, (old_vals[0], new_vals[0]))
+            return None
+        if isinstance(node, ast.JoinedStr):
+            prefix_parts: list[str] = []
+            suffix_parts: list[str] = []
+            target_keys: list[str] | None = None
+            for part in node.values:
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    if target_keys is None:
+                        prefix_parts.append(part.value)
+                    else:
+                        suffix_parts.append(part.value)
+                elif isinstance(part, ast.FormattedValue):
+                    resolved = self._resolve_string_candidates(part.value)
+                    if resolved and len(resolved) == 1:
+                        if target_keys is None:
+                            prefix_parts.append(resolved[0])
+                        else:
+                            suffix_parts.append(resolved[0])
+                    elif target_keys is None:
+                        inner = self._decompose_deferred_expr(part.value)
+                        if inner is None:
+                            return None
+                        target_keys = inner[0]
+                    else:
+                        return None
+                else:
+                    return None
+            if target_keys:
+                return (target_keys, "".join(prefix_parts), "".join(suffix_parts), None)
+        return None
+
+    def _extract_iter_strings(self, node: ast.AST) -> list[str]:
+        """Extract static string elements from a loop iterable or collection."""
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            items: list[str] = []
+            for elt in node.elts:
+                items.extend(self._resolve_string_candidates(elt))
+            return sorted(set(items))
+        if isinstance(node, ast.Name):
+            coll = self.collection_bindings.get(node.id)
+            if isinstance(coll, list):
+                return sorted(set(coll))
+            if isinstance(coll, dict):
+                return sorted(set(coll.keys()))
+            return sorted(self.string_bindings.get(node.id, set()))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in {"values", "keys"}:
+                coll_key = self._target_key(node.func.value)
+                coll = self.collection_bindings.get(coll_key) if coll_key else None
+                if isinstance(coll, dict):
+                    return sorted(set(coll.values() if node.func.attr == "values" else coll.keys()))
+        return []
+
+    def _record_value_binding(self, target: ast.AST, value: ast.AST | None) -> None:
+        """Record static string or collection assignments for downstream resolution."""
+        key = self._target_key(target)
+        if not key or value is None:
+            return
+        if isinstance(value, ast.Dict):
+            mapping: dict[str, str] = {}
+            for k_node, v_node in zip(value.keys, value.values):
+                if (
+                    isinstance(k_node, ast.Constant)
+                    and isinstance(k_node.value, str)
+                    and isinstance(v_node, ast.Constant)
+                    and isinstance(v_node.value, str)
+                ):
+                    mapping[k_node.value] = v_node.value
+            if mapping:
+                self.collection_bindings[key] = mapping
+                self.string_bindings[key] = set(mapping.values())
+            return
+        if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+            items = self._extract_iter_strings(value)
+            if items:
+                self.collection_bindings[key] = items
+                self.string_bindings[key] = set(items)
+            return
+        resolved = self._resolve_string_candidates(value)
+        if resolved:
+            self.string_bindings[key] = set(resolved)
+
+    def _record_argparse_choices(self, node: ast.Call) -> None:
+        """Capture bounded `choices=[...]` from `argparse.add_argument(...)` calls."""
+        if not (isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument"):
+            return
+        choices_node = next(
+            (kw.value for kw in node.keywords if kw.arg == "choices"),
+            None,
+        )
+        if choices_node is None:
+            return
+        choices = self._extract_iter_strings(choices_node)
+        if not choices:
+            return
+        dest_node = next((kw.value for kw in node.keywords if kw.arg == "dest"), None)
+        dest: str | None = None
+        if isinstance(dest_node, ast.Constant) and isinstance(dest_node.value, str):
+            dest = dest_node.value
+        else:
+            option_names = [
+                arg.value
+                for arg in node.args
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+            ]
+            long_opts = [opt for opt in option_names if opt.startswith("--")]
+            raw_opt = long_opts[0] if long_opts else (option_names[0] if option_names else "")
+            if raw_opt:
+                dest = raw_opt.lstrip("-").replace("-", "_")
+        if dest:
+            self.argparse_choices.setdefault(dest, set()).update(choices)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        base_names: list[str] = []
+        for base in node.bases:
+            chain = _extract_python_attr_chain(base)
+            if chain:
+                base_names.append(chain[-1])
+        cls_meta = _ClassMeta(name=node.name, bases=base_names)
+        self.meta.classes.append(cls_meta)
+        self._classes_by_name[node.name] = cls_meta
+        self._class_stack.append(node.name)
+        try:
+            self.generic_visit(node)
+        finally:
+            self._class_stack.pop()
+
+    def _visit_function_def(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        pos_args = [arg.arg for arg in (*node.args.posonlyargs, *node.args.args)]
+        defaults_map: dict[str, list[str]] = {}
+        num_pos_defaults = len(node.args.defaults)
+        if num_pos_defaults:
+            for arg_name, def_node in zip(pos_args[-num_pos_defaults:], node.args.defaults):
+                vals = self._resolve_string_candidates(def_node)
+                if vals:
+                    defaults_map[arg_name] = vals
+        for kw_arg, kw_def in zip(node.args.kwonlyargs, node.args.kw_defaults):
+            if kw_def is not None:
+                vals = self._resolve_string_candidates(kw_def)
+                if vals:
+                    defaults_map[kw_arg.arg] = vals
+
+        decorator_names = {
+            ".".join(_extract_python_attr_chain(d)) for d in node.decorator_list
+        }
+        is_method = bool(self._class_stack)
+        is_static = "staticmethod" in decorator_names
+        scope_cls = self._class_stack[-1] if self._class_stack else None
+
+        self.meta.functions.append(
+            _FunctionMeta(
+                name=node.name,
+                class_name=scope_cls,
+                params=pos_args,
+                defaults=defaults_map,
+                is_method=is_method,
+                is_staticmethod=is_static,
+            )
+        )
+
+        # Seed parameter default strings while visiting the function body.
+        saved_bindings: dict[str, set[str] | None] = {}
+        for pname, pvals in defaults_map.items():
+            saved_bindings[pname] = (
+                set(self.string_bindings[pname]) if pname in self.string_bindings else None
+            )
+            self.string_bindings[pname] = set(pvals)
+
+        self._func_stack.append(node.name)
+        try:
+            self.generic_visit(node)
+        finally:
+            self._func_stack.pop()
+            for pname, old_val in saved_bindings.items():
+                if old_val is None:
+                    self.string_bindings.pop(pname, None)
+                else:
+                    self.string_bindings[pname] = old_val
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function_def(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function_def(node)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self.generic_visit(node)
+        for target in node.targets:
+            self._record_value_binding(target, node.value)
+            self._record_class_or_param_link(target, node.value)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self.generic_visit(node)
+        self._record_value_binding(node.target, node.value)
+        self._record_class_or_param_link(node.target, node.value)
+
+    def _record_class_or_param_link(self, target: ast.AST, value: ast.AST | None) -> None:
+        """Record class-level attributes and `self.attr = param` bindings for Pass 2."""
+        if not self._class_stack or value is None:
+            return
+        cls_meta = self._classes_by_name.get(self._class_stack[-1])
+        if cls_meta is None:
+            return
+        resolved = [v for v in self._resolve_string_candidates(value) if v.strip()]
+        if isinstance(target, ast.Name) and not self._func_stack and resolved:
+            cls_meta.attrs.setdefault(target.id, set()).update(resolved)
+        elif isinstance(target, ast.Attribute):
+            chain = _extract_python_attr_chain(target)
+            if chain == ["self", target.attr]:
+                if resolved:
+                    cls_meta.attrs.setdefault(target.attr, set()).update(resolved)
+                elif isinstance(value, ast.Name) and self._func_stack:
+                    cls_meta.param_links.append(
+                        (target.attr, self._func_stack[-1], value.id)
+                    )
+
+    def visit_For(self, node: ast.For) -> None:
+        iter_items = self._extract_iter_strings(node.iter)
+        target_key = self._target_key(node.target)
+        had_prev = False
+        prev_val: set[str] = set()
+        if target_key and iter_items:
+            had_prev = target_key in self.string_bindings
+            prev_val = set(self.string_bindings.get(target_key, set()))
+            self.string_bindings[target_key] = set(iter_items)
+        try:
+            self.generic_visit(node)
+        finally:
+            if target_key and iter_items:
+                if had_prev:
+                    self.string_bindings[target_key] = prev_val
+                else:
+                    self.string_bindings.pop(target_key, None)
+
+    def _apply_resolved_import(
+        self,
+        module_name: str,
+        lineno: int,
+        package_candidates: list[str],
+        *,
+        reason_text: str,
+    ) -> bool:
+        """Record a resolved dynamic import target onto `self.facts`."""
+        if module_name.startswith("."):
+            if not package_candidates:
+                return False
+            resolved_any = False
+            for pkg_name in package_candidates:
+                try:
+                    resolved_mod = importlib.util.resolve_name(module_name, pkg_name)
+                except (ImportError, ValueError):
+                    continue
+                self.facts.imported_targets.add(resolved_mod)
+                self.facts.dynamic_import_reasons[resolved_mod] = (
+                    f"Dynamically imports local module {resolved_mod!r} at line {lineno} {reason_text}"
+                )
+                resolved_any = True
+            return resolved_any
+
+        self.facts.imported_targets.add(module_name)
+        self.facts.dynamic_import_reasons[module_name] = (
+            f"Dynamically imports local module {module_name!r} at line {lineno} {reason_text}"
+        )
+        return True
+
     def _record_dynamic_import(self, node: ast.Call) -> None:
-        """Resolve a constant string import target as a dependency edge if local."""
+        """Resolve static/bounded dynamic import targets or defer for Pass 2."""
         name_node = node.args[0] if node.args else next(
             (kw.value for kw in node.keywords if kw.arg == "name"),
             None,
         )
-        if not isinstance(name_node, ast.Constant) or not isinstance(name_node.value, str):
-            self._warn_dynamic_target("import", node, name_node)
+        package_node = node.args[1] if len(node.args) > 1 else next(
+            (kw.value for kw in node.keywords if kw.arg == "package"),
+            None,
+        )
+        pkg_candidates = self._resolve_string_candidates(package_node)
+        candidates = self._resolve_string_candidates(name_node)
+        if candidates:
+            is_literal = isinstance(name_node, ast.Constant) and isinstance(name_node.value, str)
+            reason_text = (
+                "using a constant string target."
+                if is_literal
+                else "resolved statically from local bindings."
+            )
+            for raw_module in candidates:
+                ok = self._apply_resolved_import(
+                    raw_module,
+                    node.lineno,
+                    pkg_candidates,
+                    reason_text=reason_text,
+                )
+                if not ok:
+                    self._warn_dynamic_target("relative import", node, package_node or name_node)
             return
 
-        module_name = name_node.value
-        if module_name.startswith("."):
-            package_node = node.args[1] if len(node.args) > 1 else next(
-                (kw.value for kw in node.keywords if kw.arg == "package"),
-                None,
+        decomposed = self._decompose_deferred_expr(name_node)
+        if decomposed is not None:
+            keys, prefix, suffix, replace_args = decomposed
+            self.meta.deferred_ops.append(
+                _DeferredDynamicOp(
+                    kind="relative_import" if prefix.startswith(".") else "import",
+                    lineno=node.lineno,
+                    expr_text=ast.unparse(name_node) if name_node is not None else "<missing argument>",
+                    lookup_keys=keys,
+                    scope_class=self._class_stack[-1] if self._class_stack else None,
+                    scope_func=self._func_stack[-1] if self._func_stack else None,
+                    prefix=prefix,
+                    suffix=suffix,
+                    replace_args=replace_args,
+                    package_candidates=pkg_candidates,
+                )
             )
-            if not isinstance(package_node, ast.Constant) or not isinstance(
-                package_node.value, str
-            ):
-                self._warn_dynamic_target("relative import", node, package_node)
-                return
-            try:
-                module_name = importlib.util.resolve_name(module_name, package_node.value)
-            except (ImportError, ValueError):
-                self._warn_dynamic_target("relative import", node, name_node)
-                return
+            return
 
-        self.facts.imported_targets.add(module_name)
-        self.facts.dynamic_import_reasons[module_name] = (
-            f"Dynamically imports local module {module_name!r} at line {node.lineno} "
-            "using a constant string target."
-        )
+        self._warn_dynamic_target("import", node, name_node)
+
+    def _record_call_site(self, node: ast.Call, call_names: set[str]) -> None:
+        """Capture constant string arguments passed to repo functions/constructors."""
+        pos_args = [self._resolve_string_candidates(arg) for arg in node.args]
+        kw_args: dict[str, list[str]] = {}
+        for kw in node.keywords:
+            if kw.arg:
+                vals = self._resolve_string_candidates(kw.value)
+                if vals:
+                    kw_args[kw.arg] = vals
+        if any(pos_args) or kw_args:
+            self.meta.call_sites.append(
+                _CallSiteMeta(callee_names=call_names, pos_args=pos_args, kw_args=kw_args)
+            )
 
     def visit_Call(self, node: ast.Call) -> None:
+        self._record_argparse_choices(node)
         line_calls = self.facts.calls_by_line.setdefault(node.lineno, set())
         if isinstance(node.func, ast.Name):
             raw_name = node.func.id
@@ -238,16 +720,40 @@ class _PythonModuleVisitor(ast.NodeVisitor):
             self._record_dynamic_import(node)
         elif "getattr" in call_names:
             attribute_node = node.args[1] if len(node.args) > 1 else None
-            if isinstance(attribute_node, ast.Constant) and isinstance(
-                attribute_node.value, str
-            ):
-                line_calls.add(attribute_node.value)
+            attr_candidates = self._resolve_string_candidates(attribute_node)
+            if attr_candidates:
+                for attr_name in attr_candidates:
+                    line_calls.add(attr_name)
                 self.facts.call_reasons_by_line[node.lineno] = (
-                    f"Resolves attribute {attribute_node.value!r} with getattr() "
+                    f"Resolves attribute {', '.join(repr(a) for a in attr_candidates)} with getattr() "
                     f"at line {node.lineno}."
                 )
             else:
-                self._warn_dynamic_target("getattr attribute", node, attribute_node)
+                decomposed = self._decompose_deferred_expr(attribute_node)
+                if decomposed is not None:
+                    keys, prefix, suffix, replace_args = decomposed
+                    self.meta.deferred_ops.append(
+                        _DeferredDynamicOp(
+                            kind="getattr",
+                            lineno=node.lineno,
+                            expr_text=ast.unparse(attribute_node) if attribute_node is not None else "",
+                            lookup_keys=keys,
+                            scope_class=self._class_stack[-1] if self._class_stack else None,
+                            scope_func=self._func_stack[-1] if self._func_stack else None,
+                            prefix=prefix,
+                            suffix=suffix,
+                            replace_args=replace_args,
+                        )
+                    )
+                else:
+                    logger.debug(
+                        "%s:%d: skipping non-static getattr target %r",
+                        self.facts.rel_path,
+                        node.lineno,
+                        ast.unparse(attribute_node) if attribute_node is not None else "",
+                    )
+        else:
+            self._record_call_site(node, call_names)
         self.generic_visit(node)
 
     def visit_Constant(self, node: ast.Constant) -> None:
@@ -262,10 +768,14 @@ class PythonAnalyzer:
 
     extensions: tuple[str, ...] = (".py",)
 
+    def __init__(self) -> None:
+        self._last_meta: _PythonModuleMeta | None = None
+
     def is_test_file(self, rel_path: str) -> bool:
         return is_test_file(rel_path)
 
     def parse_file(self, full_path: Path, rel_path: Path) -> ParsedFileFacts | None:
+        self._last_meta = None
         try:
             source = full_path.read_text(encoding="utf-8")
             tree = ast.parse(source, filename=rel_path.as_posix())
@@ -283,6 +793,7 @@ class PythonAnalyzer:
             )
         visitor = _PythonModuleVisitor(rel_path)
         visitor.visit(tree)
+        self._last_meta = visitor.meta
         return visitor.facts
 
 
@@ -383,12 +894,25 @@ class JsTsAnalyzer:
 
         facts = ParsedFileFacts(rel_path=rel_path.as_posix())
         aliases: dict[str, str] = {}
+        string_vars: dict[str, str] = {}
 
         stack = [tree.root_node]
         while stack:
             node = stack.pop()
             if node.type == "import_statement":
                 self._collect_js_imports(node, source_bytes, rel_path, facts, aliases)
+            elif node.type == "variable_declarator":
+                var_name_node = node.child_by_field_name("name")
+                var_val_node = node.child_by_field_name("value")
+                if (
+                    var_name_node is not None
+                    and var_val_node is not None
+                    and var_name_node.type == "identifier"
+                    and var_val_node.type == "string"
+                ):
+                    string_vars[self._node_text(var_name_node, source_bytes)] = (
+                        self._strip_quotes(self._node_text(var_val_node, source_bytes))
+                    )
             elif node.type == "call_expression":
                 lineno = node.start_point[0] + 1
                 fn_node = node.child_by_field_name("function")
@@ -408,6 +932,14 @@ class JsTsAnalyzer:
                                         spec = self._strip_quotes(
                                             self._node_text(arg, source_bytes)
                                         )
+                                        facts.imported_targets.add(
+                                            _resolve_relative_js_import(rel_path, spec)
+                                        )
+                                    elif (
+                                        arg.type == "identifier"
+                                        and self._node_text(arg, source_bytes) in string_vars
+                                    ):
+                                        spec = string_vars[self._node_text(arg, source_bytes)]
                                         facts.imported_targets.add(
                                             _resolve_relative_js_import(rel_path, spec)
                                         )
@@ -459,6 +991,160 @@ def _discover_source_files(
     return discovered
 
 
+def _resolve_cross_file_dynamic_ops(
+    analyses: dict[str, ParsedFileFacts],
+    module_metas: list[_PythonModuleMeta],
+    warnings: list[str] | None = None,
+) -> None:
+    """Pass 2: Resolve deferred dynamic imports/getattr via repo-wide calls and subclasses."""
+    if not module_metas:
+        return
+
+    # 1. Index classes, subclass relationships, and class attributes across the repo.
+    classes_by_name: dict[str, list[_ClassMeta]] = {}
+    subclasses_by_base: dict[str, set[str]] = {}
+    for meta in module_metas:
+        for cls in meta.classes:
+            classes_by_name.setdefault(cls.name, []).append(cls)
+            for base in cls.bases:
+                subclasses_by_base.setdefault(base, set()).add(cls.name)
+
+    def _collect_inherited_and_subclass_attrs(class_name: str) -> dict[str, set[str]]:
+        collected: dict[str, set[str]] = {}
+        visited: set[str] = set()
+        queue = [class_name]
+        while queue:
+            curr = queue.pop(0)
+            if curr in visited:
+                continue
+            visited.add(curr)
+            for cls in classes_by_name.get(curr, []):
+                for attr, vals in cls.attrs.items():
+                    collected.setdefault(attr, set()).update(vals)
+            for sub in subclasses_by_base.get(curr, set()):
+                queue.append(sub)
+        return collected
+
+    # 2. Index function/method parameter values from defaults and cross-file call sites.
+    all_calls: list[_CallSiteMeta] = [
+        cs for meta in module_metas for cs in meta.call_sites
+    ]
+    param_values: dict[tuple[str | None, str, str], set[str]] = {}
+
+    for meta in module_metas:
+        for fn in meta.functions:
+            for pname, dvals in fn.defaults.items():
+                param_values.setdefault((fn.class_name, fn.name, pname), set()).update(dvals)
+
+            match_names = {fn.name}
+            if fn.class_name:
+                match_names.add(f"{fn.class_name}.{fn.name}")
+                if fn.name == "__init__":
+                    match_names.add(fn.class_name)
+
+            effective_params = (
+                fn.params[1:]
+                if fn.is_method and not fn.is_staticmethod and fn.params and fn.params[0] in {"self", "cls"}
+                else fn.params
+            )
+
+            for cs in all_calls:
+                if not (cs.callee_names & match_names):
+                    continue
+                for idx, arg_vals in enumerate(cs.pos_args):
+                    if arg_vals and idx < len(effective_params):
+                        param_values.setdefault(
+                            (fn.class_name, fn.name, effective_params[idx]), set()
+                        ).update(arg_vals)
+                for kw_name, kw_vals in cs.kw_args.items():
+                    if kw_vals and kw_name in effective_params:
+                        param_values.setdefault(
+                            (fn.class_name, fn.name, kw_name), set()
+                        ).update(kw_vals)
+
+    # Propagate constructor/method `self.attr = param` links into class attributes.
+    for meta in module_metas:
+        for cls in meta.classes:
+            for attr_name, method_name, param_name in cls.param_links:
+                vals = param_values.get((cls.name, method_name, param_name))
+                if vals:
+                    cls.attrs.setdefault(attr_name, set()).update(vals)
+
+    # 3. Resolve each deferred dynamic operation across files.
+    for meta in module_metas:
+        facts = analyses.get(meta.rel_path)
+        if facts is None:
+            continue
+        for op in meta.deferred_ops:
+            candidates: set[str] = set()
+            for key in op.lookup_keys:
+                if op.scope_func:
+                    candidates.update(
+                        param_values.get((op.scope_class, op.scope_func, key), set())
+                    )
+                    candidates.update(
+                        param_values.get((None, op.scope_func, key), set())
+                    )
+                if op.scope_class:
+                    cls_attrs = _collect_inherited_and_subclass_attrs(op.scope_class)
+                    leaf_key = key.split(".")[-1]
+                    candidates.update(cls_attrs.get(leaf_key, set()))
+
+            resolved_vals: list[str] = []
+            for raw_val in sorted(candidates):
+                transformed = raw_val
+                if op.replace_args:
+                    transformed = transformed.replace(op.replace_args[0], op.replace_args[1])
+                resolved_vals.append(f"{op.prefix}{transformed}{op.suffix}")
+
+            if resolved_vals:
+                if op.kind == "getattr":
+                    line_calls = facts.calls_by_line.setdefault(op.lineno, set())
+                    for attr_name in resolved_vals:
+                        line_calls.add(attr_name)
+                    facts.call_reasons_by_line[op.lineno] = (
+                        f"Resolves attribute {', '.join(repr(a) for a in resolved_vals)} "
+                        f"with getattr() at line {op.lineno} via cross-file call/class analysis."
+                    )
+                else:
+                    for mod_name in resolved_vals:
+                        if mod_name.startswith("."):
+                            for pkg_name in op.package_candidates:
+                                try:
+                                    resolved_mod = importlib.util.resolve_name(mod_name, pkg_name)
+                                except (ImportError, ValueError):
+                                    continue
+                                facts.imported_targets.add(resolved_mod)
+                                facts.dynamic_import_reasons[resolved_mod] = (
+                                    f"Dynamically imports local module {resolved_mod!r} at line {op.lineno} "
+                                    "via cross-file call/class analysis."
+                                )
+                        else:
+                            facts.imported_targets.add(mod_name)
+                            facts.dynamic_import_reasons[mod_name] = (
+                                f"Dynamically imports local module {mod_name!r} at line {op.lineno} "
+                                "via cross-file call/class analysis."
+                            )
+                continue
+
+            if op.kind in {"import", "relative_import"}:
+                kind_label = "relative import" if op.kind == "relative_import" else "import"
+                warn_msg = (
+                    f"{meta.rel_path}:{op.lineno}: dynamic {kind_label} target "
+                    f"{op.expr_text!r} cannot be resolved statically; review this usage manually."
+                )
+                facts.warnings.append(warn_msg)
+                if warnings is not None:
+                    warnings.append(warn_msg)
+            else:
+                logger.debug(
+                    "%s:%d: unresolved dynamic getattr target %r",
+                    meta.rel_path,
+                    op.lineno,
+                    op.expr_text,
+                )
+
+
 def _parse_repo_files(
     root: Path,
     source_files: list[Path],
@@ -467,16 +1153,20 @@ def _parse_repo_files(
 ) -> dict[str, ParsedFileFacts]:
     """Parse each supported file via its registered `LanguageAnalyzer`."""
     analyses: dict[str, ParsedFileFacts] = {}
+    python_metas: list[_PythonModuleMeta] = []
     for rel_path in source_files:
         analyzer = analyzer_map[rel_path.suffix.lower()]
         facts = analyzer.parse_file(root / rel_path, rel_path)
         if facts is None:
             continue
+        if isinstance(analyzer, PythonAnalyzer) and analyzer._last_meta is not None:
+            python_metas.append(analyzer._last_meta)
         if warnings is not None and facts.warnings:
             warnings.extend(facts.warnings)
         if facts.skipped:
             continue
         analyses[facts.rel_path] = facts
+    _resolve_cross_file_dynamic_ops(analyses, python_metas, warnings=warnings)
     return analyses
 
 

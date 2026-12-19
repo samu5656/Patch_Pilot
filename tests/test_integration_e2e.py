@@ -307,3 +307,100 @@ def test_e2e_ui_publish_pr_creates_branch_and_opens_pr(
     assert captured["title"] == "UI Migration PR"
     assert captured["base"] == "main"
     assert "RULE-001" in captured["body"]
+
+
+def test_e2e_ui_publish_pr_retry_reuses_committed_branch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = _setup_temp_repo(tmp_path)
+    (repo / "payment.py").write_text("# updated v2\n", encoding="utf-8")
+
+    attempts = 0
+    seen_branches: list[str] = []
+
+    def flaky_open_pr(repo_path, branch_name, title, body, base_branch=None):
+        nonlocal attempts
+        attempts += 1
+        seen_branches.append(branch_name)
+        if attempts == 1:
+            raise RuntimeError("push failed once")
+        return "https://github.com/org/repo/pull/43"
+
+    monkeypatch.setattr("patchpilot.git_pr.open_pull_request", flaky_open_pr)
+
+    verified = {
+        "repo_path": str(repo),
+        "rules": [],
+        "impact": analyze_impact(str(SAMPLE_REPO), target_symbols=["charge_card"]),
+        "patches": [
+            PatchResult(
+                file_path="payment.py",
+                original_code="old",
+                updated_code="# updated v2\n",
+                rule_ids_cited=["RULE-001"],
+                explanation="Migrated payment.",
+            )
+        ],
+        "changed_files": ["payment.py"],
+        "test_result": RunnerTestResult(passed=True, exit_code=0),
+    }
+
+    try:
+        _publish_pr(verified, pr_title="Retry PR", base_branch="main")
+        assert False, "Expected first PR call to fail"
+    except RuntimeError:
+        pass
+
+    pr_url = _publish_pr(verified, pr_title="Retry PR", base_branch="main")
+    assert pr_url == "https://github.com/org/repo/pull/43"
+    assert len(seen_branches) == 2
+    assert seen_branches[0] == seen_branches[1]
+
+
+def test_open_pull_request_returns_existing_pr_url_on_422(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from github import GithubException
+
+    from patchpilot.git_pr import open_pull_request
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_real_token_123")
+    monkeypatch.setattr("patchpilot.git_pr.is_git_repo", lambda p: True)
+    monkeypatch.setattr(
+        "patchpilot.git_pr._run_git",
+        lambda root, args: "https://github.com/samu5656/Patch-Pilot-Demo.git"
+        if args[:2] == ["remote", "get-url"]
+        else "ok",
+    )
+
+    class FakeRepo:
+        def create_pull(self, **kwargs):
+            raise GithubException(
+                422,
+                {"message": "Validation Failed", "errors": [{"message": "A pull request already exists"}]},
+                headers={},
+            )
+
+        def get_pulls(self, **kwargs):
+            return [SimpleNamespace(html_url="https://github.com/samu5656/Patch-Pilot-Demo/pull/7")]
+
+    class FakeGithub:
+        def __init__(self, **kwargs):
+            pass
+
+        def get_repo(self, slug):
+            assert slug == "samu5656/Patch-Pilot-Demo"
+            return FakeRepo()
+
+    monkeypatch.setattr("github.Github", FakeGithub)
+
+    url = open_pull_request(
+        str(tmp_path),
+        branch_name="patchpilot/migrate-20261218-095218",
+        title="PatchPilot PR",
+        body="Body",
+        base_branch="main",
+    )
+    assert url == "https://github.com/samu5656/Patch-Pilot-Demo/pull/7"
